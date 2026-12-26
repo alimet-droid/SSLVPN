@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AppWindow,
   Check,
@@ -11,8 +11,7 @@ import {
   Wifi,
   Zap,
 } from 'lucide-react';
-import type { VpnProfile } from '../types/vpn';
-import { PRESET_ANDROID_APPS } from '../types/vpn';
+import type { InstalledAndroidApp, VpnProfile } from '../types/vpn';
 import {
   buildQuickToggleDeepLink,
   downloadTextFile,
@@ -25,11 +24,14 @@ import {
 interface AndroidBridgeViewProps {
   profiles: VpnProfile[];
   activeProfile: VpnProfile | null;
+  installedApps: InstalledAndroidApp[];
   connectedProfileId: string | null;
   currentWifiSsid: string;
   isNativeApp: boolean;
   onSelectProfile: (profileId: string) => void;
   onToggleVpn: (profile: VpnProfile) => void;
+  onUpdateQuickTileLabel: (profileId: string, nextLabel: string) => void;
+  onNotify: (message: string) => void;
   onEditProfile: (profile: VpnProfile) => void;
 }
 
@@ -38,33 +40,76 @@ type ExportFormat = 'openfortivpn' | 'termux' | 'macrodroid' | 'kotlin';
 export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
   profiles,
   activeProfile,
+  installedApps,
   connectedProfileId,
   currentWifiSsid,
   isNativeApp,
   onSelectProfile,
   onToggleVpn,
+  onUpdateQuickTileLabel,
+  onNotify,
   onEditProfile,
 }) => {
   const [exportTab, setExportTab] = useState<ExportFormat>('openfortivpn');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [simAppPkg, setSimAppPkg] = useState<string>('');
   const [simNetwork, setSimNetwork] = useState<string>(currentWifiSsid || '');
+  const [editingTileLabel, setEditingTileLabel] = useState(false);
+  const [tileLabelInput, setTileLabelInput] = useState('');
 
   const profile = activeProfile ?? profiles[0] ?? null;
 
+  useEffect(() => {
+    if (profile) {
+      setTileLabelInput(profile.quickTileLabel || profile.name);
+      setEditingTileLabel(false);
+    }
+  }, [profile?.id, profile?.quickTileLabel, profile?.name]);
+
+  const appLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const app of installedApps) {
+      map.set(app.packageName, app.label);
+    }
+    return map;
+  }, [installedApps]);
+
+  const selectableSimApps = useMemo(() => {
+    const seen = new Set<string>();
+    const list: { packageName: string; label: string }[] = [];
+    if (profile) {
+      for (const pkg of profile.autoTriggerApps) {
+        if (!seen.has(pkg)) {
+          seen.add(pkg);
+          list.push({ packageName: pkg, label: appLabelMap.get(pkg) || pkg });
+        }
+      }
+    }
+    for (const app of installedApps) {
+      if (!seen.has(app.packageName)) {
+        seen.add(app.packageName);
+        list.push(app);
+      }
+    }
+    return list;
+  }, [profile, installedApps, appLabelMap]);
+
   const effectiveSimApp = useMemo(() => {
     if (!profile) return '';
-    if (simAppPkg) return simAppPkg;
-    return profile.autoTriggerApps[0] ?? PRESET_ANDROID_APPS[0].packageName;
-  }, [profile, simAppPkg]);
+    if (simAppPkg && selectableSimApps.some((a) => a.packageName === simAppPkg)) {
+      return simAppPkg;
+    }
+    return selectableSimApps[0]?.packageName ?? '';
+  }, [profile, simAppPkg, selectableSimApps]);
 
   const copyText = async (key: string, text: string) => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedKey(key);
+      onNotify('Panoya kopyalandı.');
       window.setTimeout(() => setCopiedKey(null), 2000);
     } catch {
-      // Clipboard blocked in restricted context
+      onNotify('Panoya kopyalama engellendi.');
     }
   };
 
@@ -82,19 +127,21 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
     Boolean(trimmedSimNet) &&
     profile.bypassNetworks.some((n) => n.toLowerCase() === trimmedSimNet.toLowerCase());
   const simAppMatches =
-    profile.perAppMode !== 'off' && profile.autoTriggerApps.includes(effectiveSimApp);
+    Boolean(effectiveSimApp) &&
+    profile.perAppMode !== 'off' &&
+    profile.autoTriggerApps.includes(effectiveSimApp);
 
   const simDecision = simIsBypassed
     ? {
         status: 'bypass',
         title: `VPN Pas Geçilir (${trimmedSimNet})`,
         detail:
-          'Cihaz güvenilen ağ listesinde olduğu için uygulama açılsa dahi bağımsız SSL VPN tüneli başlatılmaz.',
+          'Cihaz güvenilen ağ listesinde olduğu için uygulama açılsa dahi yerleşik SSL VPN tüneli başlatılmaz.',
       }
     : simAppMatches
       ? {
           status: 'connect',
-          title: 'Bağımsız SSL VPN Otomatik Açılır',
+          title: 'Yerleşik SSL VPN Otomatik Açılır',
           detail:
             profile.perAppMode === 'auto_connect'
               ? `Seçili uygulama açıldığında FortiQuick yerleşik Android VpnService ile ${profile.host}:${profile.port} tünelini başlatır.`
@@ -117,7 +164,7 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
       filename: `${slug}.conf`,
       mime: 'text/plain;charset=utf-8',
       content: generateOpenFortiVpnConf(profile),
-      note: 'FortiClient gerektirmeyen açık kaynaklı openfortivpn yapılandırma dosyası (kullanıcı adı + parola ile bağlanır).',
+      note: 'Açık kaynaklı openfortivpn yapılandırma dosyası (kullanıcı adı + parola ile bağlanır).',
     },
     termux: {
       filename: `fortiquick-${slug}.sh`,
@@ -135,12 +182,28 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
       filename: `FortiQuickProfileConfig.kt`,
       mime: 'text/plain;charset=utf-8',
       content: generateAndroidVpnSummaryKotlin(profile),
-      note: 'GitHub Actions ile derlenen yerleşik Android VpnService + Quick Settings Tile APK yapılandırma özeti.',
+      note: 'Yerleşik Android VpnService + Quick Settings Tile APK yapılandırma özeti.',
     },
   };
 
   const currentExport = exportContentMap[exportTab];
   const deepLinkUrl = buildQuickToggleDeepLink(profile.id);
+
+  const handleSaveTileLabel = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = tileLabelInput.trim().slice(0, 24);
+    if (!cleaned) {
+      onNotify('Kare etiketi boş bırakılamaz.');
+      return;
+    }
+    onUpdateQuickTileLabel(profile.id, cleaned);
+    setEditingTileLabel(false);
+  };
+
+  const handleDownloadExport = () => {
+    const result = downloadTextFile(currentExport.filename, currentExport.content, currentExport.mime);
+    onNotify(result.message);
+  };
 
   return (
     <div className="space-y-6">
@@ -150,7 +213,7 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
             Android Telefon &amp; Tablet APK Köprüsü
           </h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            FortiClient kurulumu gerektirmeyen yerleşik Android VpnService, Hızlı Ayarlar Karesi ve güvenilen ağ pas geçme kontrolü.
+            Yerleşik Android VpnService, Hızlı Ayarlar Karesi ve güvenilen ağ pas geçme kontrolü.
           </p>
         </div>
 
@@ -182,7 +245,7 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
           <span>
             {isNativeApp
               ? 'Bağımsız Android APK içinde çalışıyor — yerleşik VpnService, Android Keystore parola şifrelemesi ve Quick Settings Karesi aktif.'
-              : 'Tarayıcı önizlemesindesiniz. Telefon ve tabletinizde FortiClient olmadan doğrudan tünel açmak için GitHub üzerinden oluşturulan FortiQuick APK paketini kurun.'}
+              : 'Tarayıcı önizlemesindesiniz. Telefon ve tabletinizde doğrudan tünel açmak için GitHub üzerinden oluşturulan FortiQuick APK paketini kurun.'}
           </span>
         </div>
         <span className="font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
@@ -201,15 +264,57 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
               </h2>
               <button
                 type="button"
-                onClick={() => onEditProfile(profile)}
-                className="text-xs font-medium text-[#D92D20] dark:text-red-400 hover:underline"
+                onClick={() => {
+                  setTileLabelInput(profile.quickTileLabel || profile.name);
+                  setEditingTileLabel((prev) => !prev);
+                }}
+                className="min-h-[36px] px-2 text-xs font-medium text-[#D92D20] dark:text-red-400 hover:underline"
               >
-                Etiketi Düzenle
+                {editingTileLabel ? 'Kapat' : 'Etiketi Düzenle'}
               </button>
             </div>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
               Bildirim panelindeki FortiQuick karesi doğrudan yerleşik SSL VPN servisini açıp kapatır.
             </p>
+
+            {/* Inline Quick Settings Tile Label Editor */}
+            {editingTileLabel && (
+              <form
+                onSubmit={handleSaveTileLabel}
+                className="mt-4 p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5"
+              >
+                <label
+                  htmlFor="inline-qs-tile-label"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Quick Settings Kare Etiketi (maks 24 karakter)
+                </label>
+                <input
+                  id="inline-qs-tile-label"
+                  type="text"
+                  maxLength={24}
+                  value={tileLabelInput}
+                  onChange={(e) => setTileLabelInput(e.target.value)}
+                  placeholder="Örn: Ofis VPN"
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-sm text-slate-900 dark:text-slate-100"
+                />
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingTileLabel(false)}
+                    className="min-h-[40px] px-3 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-600 dark:text-slate-300"
+                  >
+                    Vazgeç
+                  </button>
+                  <button
+                    type="submit"
+                    className="min-h-[40px] px-4 rounded-xl bg-[#D92D20] text-white text-xs font-medium hover:bg-[#B42318]"
+                  >
+                    Kaydet
+                  </button>
+                </div>
+              </form>
+            )}
 
             {/* Simulated Android Quick Settings Grid */}
             <div className="mt-5 rounded-2xl bg-[#0F172A] text-slate-100 p-4">
@@ -293,7 +398,7 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
               Uygulama &amp; Ağ Pas Geçme Kural Testi
             </h2>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Hangi uygulama hangi Wi-Fi ağında açıldığında tünelin devreye gireceğini veya pas geçileceğini test edin.
+              Seçtiğiniz uygulamalar hangi Wi-Fi ağında açıldığında tünelin devreye gireceğini veya pas geçileceğini test edin.
             </p>
 
             <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -301,26 +406,26 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
                   Açılan Android Uygulaması
                 </label>
-                <select
-                  value={effectiveSimApp}
-                  onChange={(e) => setSimAppPkg(e.target.value)}
-                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
-                >
-                  {Array.from(
-                    new Set([
-                      ...profile.autoTriggerApps,
-                      ...PRESET_ANDROID_APPS.map((a) => a.packageName),
-                    ]),
-                  ).map((pkg) => {
-                    const preset = PRESET_ANDROID_APPS.find((p) => p.packageName === pkg);
-                    const isTrigger = profile.autoTriggerApps.includes(pkg);
-                    return (
-                      <option key={pkg} value={pkg}>
-                        {preset ? preset.label : pkg} {isTrigger ? '(Tetikleyici)' : ''}
-                      </option>
-                    );
-                  })}
-                </select>
+                {selectableSimApps.length > 0 ? (
+                  <select
+                    value={effectiveSimApp}
+                    onChange={(e) => setSimAppPkg(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
+                  >
+                    {selectableSimApps.map((app) => {
+                      const isTrigger = profile.autoTriggerApps.includes(app.packageName);
+                      return (
+                        <option key={app.packageName} value={app.packageName}>
+                          {app.label} {isTrigger ? '(Seçili)' : ''}
+                        </option>
+                      );
+                    })}
+                  </select>
+                ) : (
+                  <div className="min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs text-slate-500">
+                    Profil düzenlemeden yüklü uygulama seçin
+                  </div>
+                )}
               </div>
 
               <div>
@@ -333,8 +438,7 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
                   className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
                 >
                   <option value="">Mobil Veri (4.5G / 5G)</option>
-                  <option value="Ev-WiFi-Fiber">Ev-WiFi-Fiber (Harici Ağ)</option>
-                  <option value="Kafe-Public-WiFi">Kafe-Public-WiFi (Harici Ağ)</option>
+                  <option value="Ev-WiFi">Ev-WiFi (Harici Ağ)</option>
                   {profile.bypassNetworks.map((ssid) => (
                     <option key={ssid} value={ssid}>
                       {ssid} (Güvenilen / Pas Geç)
@@ -402,7 +506,7 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
                 Bağımsız Açık Protokol Dışa Aktarma
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                FortiClient olmadan openfortivpn, Termux:Widget, MacroDroid veya yerleşik Android APK ile kullanılacak yapılandırmalar.
+                openfortivpn, Termux:Widget, MacroDroid veya yerleşik Android APK yapılandırmasını kopyalayın veya İndirilenler klasörüne kaydedin.
               </p>
             </div>
           </div>
@@ -418,9 +522,7 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
             </button>
             <button
               type="button"
-              onClick={() =>
-                downloadTextFile(currentExport.filename, currentExport.content, currentExport.mime)
-              }
+              onClick={handleDownloadExport}
               className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-medium inline-flex items-center gap-1.5 hover:opacity-90 whitespace-nowrap"
             >
               <Download className="w-4 h-4" />

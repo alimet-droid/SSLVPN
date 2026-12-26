@@ -1,24 +1,31 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Activity,
   Check,
   Edit3,
   Plus,
+  Search,
   Shield,
+  Smartphone,
   Trash2,
   Wifi,
   X,
 } from 'lucide-react';
-import type { AuthMethod, PerAppMode, ProbeResult, VpnProfile, VpnProfileDraft } from '../types/vpn';
-import {
-  AUTH_METHOD_LABELS,
-  PER_APP_MODE_LABELS,
-  PRESET_ANDROID_APPS,
+import type {
+  AuthMethod,
+  InstalledAndroidApp,
+  PerAppMode,
+  ProbeResult,
+  VpnProfile,
+  VpnProfileDraft,
 } from '../types/vpn';
+import { AUTH_METHOD_LABELS, PER_APP_MODE_LABELS } from '../types/vpn';
 
 interface ProfileManagerProps {
   profiles: VpnProfile[];
   activeProfileId: string | null;
+  installedApps: InstalledAndroidApp[];
+  isNativeApp: boolean;
   editingProfile: VpnProfile | 'new' | null;
   onStartEdit: (profile: VpnProfile | 'new' | null) => void;
   onSelectProfile: (profileId: string) => void;
@@ -35,7 +42,7 @@ const EMPTY_DRAFT: VpnProfileDraft = {
   username: '',
   authMethod: 'password',
   trustedCert: '',
-  useDtls: true,
+  useDtls: false,
   splitTunnel: true,
   alwaysOn: false,
   autoReconnect: true,
@@ -43,7 +50,7 @@ const EMPTY_DRAFT: VpnProfileDraft = {
   pinnedShortcut: true,
   quickTileEnabled: false,
   quickTileLabel: '',
-  perAppMode: 'auto_connect',
+  perAppMode: 'off',
   autoTriggerApps: [],
   bypassNetworks: [],
   shortcutOrder: 1,
@@ -54,6 +61,8 @@ const EMPTY_DRAFT: VpnProfileDraft = {
 export const ProfileManager: React.FC<ProfileManagerProps> = ({
   profiles,
   activeProfileId,
+  installedApps,
+  isNativeApp,
   editingProfile,
   onStartEdit,
   onSelectProfile,
@@ -71,7 +80,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
             Bağımsız SSL VPN Profilleri
           </h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Kullanıcı adı ve parola ile bağlanan SSL VPN profilleri, uygulama tetikleyicileri ve güvenilen Wi-Fi pas geçme kuralları.
+            Kullanıcı adı ve parola ile bağlanan SSL VPN profilleri, yüklü uygulama seçimi ve güvenilen Wi-Fi pas geçme kuralları.
           </p>
         </div>
         <button
@@ -91,7 +100,7 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
             Kayıtlı profil bulunamadı
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            İş yerinizin FortiGate SSL VPN bilgilerini girerek başlayın.
+            İş yerinizin SSL VPN bilgilerini girerek başlayın.
           </p>
         </div>
       ) : (
@@ -164,11 +173,9 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                   </div>
                 </div>
 
-                {/* Unboxed Metadata Line (Zero-Pill Discipline) */}
+                {/* Unboxed Metadata Line */}
                 <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
                   <span>{AUTH_METHOD_LABELS[profile.authMethod]}</span>
-                  <span aria-hidden="true">·</span>
-                  <span>{profile.useDtls ? 'DTLS' : 'TLS'}</span>
                   <span aria-hidden="true">·</span>
                   <span>{profile.splitTunnel ? 'Split Tunnel' : 'Tam Tünel'}</span>
                   {profile.quickTileEnabled && (
@@ -184,12 +191,12 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
                 {/* Per-App & Bypass Network Summary */}
                 <div className="mt-4 pt-3.5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                   <div>
-                    <p className="text-slate-400 dark:text-slate-500">Otomatik Uygulamalar</p>
+                    <p className="text-slate-400 dark:text-slate-500">Seçili Uygulamalar</p>
                     <p className="mt-0.5 text-slate-700 dark:text-slate-300 truncate">
                       {profile.perAppMode === 'off'
                         ? 'Kapalı'
                         : profile.autoTriggerApps.length > 0
-                          ? `${profile.autoTriggerApps.length} uygulama tanımlı`
+                          ? `${profile.autoTriggerApps.length} uygulama seçildi`
                           : 'Seçili uygulama yok'}
                     </p>
                   </div>
@@ -211,6 +218,8 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
       {editingProfile && (
         <ProfileEditorSheet
           initialProfile={editingProfile === 'new' ? null : editingProfile}
+          installedApps={installedApps}
+          isNativeApp={isNativeApp}
           nextOrder={profiles.length + 1}
           onClose={() => onStartEdit(null)}
           onSave={onSaveProfile}
@@ -223,6 +232,8 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
 
 interface ProfileEditorSheetProps {
   initialProfile: VpnProfile | null;
+  installedApps: InstalledAndroidApp[];
+  isNativeApp: boolean;
   nextOrder: number;
   onClose: () => void;
   onSave: (draft: VpnProfileDraft, existingId?: string) => Promise<void>;
@@ -231,6 +242,8 @@ interface ProfileEditorSheetProps {
 
 const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
   initialProfile,
+  installedApps,
+  isNativeApp,
   nextOrder,
   onClose,
   onSave,
@@ -264,14 +277,32 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
       : { ...EMPTY_DRAFT, shortcutOrder: Math.min(100, nextOrder) },
   );
 
-  const [customAppInput, setCustomAppInput] = useState('');
+  const [appSearch, setAppSearch] = useState('');
   const [ssidInput, setSsidInput] = useState('');
   const [saving, setSaving] = useState(false);
   const [probing, setProbing] = useState(false);
   const [probeMessage, setProbeMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const togglePresetApp = (pkg: string) => {
+  const appLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const app of installedApps) {
+      map.set(app.packageName, app.label);
+    }
+    return map;
+  }, [installedApps]);
+
+  const filteredInstalledApps = useMemo(() => {
+    const q = appSearch.trim().toLowerCase();
+    if (!q) return installedApps;
+    return installedApps.filter(
+      (app) =>
+        app.label.toLowerCase().includes(q) ||
+        app.packageName.toLowerCase().includes(q),
+    );
+  }, [installedApps, appSearch]);
+
+  const toggleApp = (pkg: string) => {
     setDraft((prev) => {
       if (prev.autoTriggerApps.includes(pkg)) {
         return { ...prev, autoTriggerApps: prev.autoTriggerApps.filter((item) => item !== pkg) };
@@ -279,15 +310,6 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
       if (prev.autoTriggerApps.length >= 10) return prev;
       return { ...prev, autoTriggerApps: [...prev.autoTriggerApps, pkg] };
     });
-  };
-
-  const addCustomApp = () => {
-    const clean = customAppInput.trim();
-    if (!clean || clean.length < 2 || draft.autoTriggerApps.length >= 10) return;
-    if (!draft.autoTriggerApps.includes(clean)) {
-      setDraft((prev) => ({ ...prev, autoTriggerApps: [...prev.autoTriggerApps, clean] }));
-    }
-    setCustomAppInput('');
   };
 
   const addBypassNetwork = () => {
@@ -342,7 +364,7 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
       return;
     }
     if (!cleanHost || !/^[a-zA-Z0-9.-]+$/.test(cleanHost)) {
-      setErrorMessage('Geçerli bir Fortinet sunucu adresi veya IPv4 girin (örn. vpn.sirketiniz.com).');
+      setErrorMessage('Geçerli bir SSL VPN sunucu adresi veya IPv4 girin (örn. vpn.sirketiniz.com).');
       return;
     }
 
@@ -370,7 +392,7 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
           <div className="w-10 h-1.5 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto mb-3 lg:hidden" />
           <div className="flex items-center justify-between gap-4">
             <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100">
-              {initialProfile ? 'SSL VPN Profilini Düzenle' : 'Yeni Fortinet SSL VPN Profili'}
+              {initialProfile ? 'SSL VPN Profilini Düzenle' : 'Yeni SSL VPN Profili'}
             </h2>
             <button
               type="button"
@@ -391,10 +413,10 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
             </div>
           )}
 
-          {/* Section 1: Core FortiGate SSL VPN Parameters */}
+          {/* Section 1: Core SSL VPN Parameters */}
           <div className="space-y-4">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              1. FortiGate Bağlantı Bilgileri
+              1. SSL VPN Bağlantı Bilgileri
             </h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="sm:col-span-2">
@@ -407,7 +429,7 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
                   maxLength={80}
                   value={draft.name}
                   onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-                  placeholder="Örn: Merkez Ofis SSL VPN"
+                  placeholder="Örn: İş Yeri SSL VPN"
                   className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
                 />
               </div>
@@ -451,14 +473,14 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
                   maxLength={100}
                   value={draft.realm}
                   onChange={(e) => setDraft({ ...draft, realm: e.target.value })}
-                  placeholder="calisan"
+                  placeholder="Boş bırakılabilir"
                   className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm font-mono text-slate-900 dark:text-slate-100"
                 />
               </div>
 
               <div>
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
-                  Kullanıcı Adı (Parola bulutta saklanmaz)
+                  Kullanıcı Adı
                 </label>
                 <input
                   type="text"
@@ -518,7 +540,7 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
                   maxLength={128}
                   value={draft.trustedCert}
                   onChange={(e) => setDraft({ ...draft, trustedCert: e.target.value })}
-                  placeholder="openfortivpn trusted-cert SHA-256 (opsiyonel)"
+                  placeholder="SHA-256 parmak izi (opsiyonel)"
                   className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-slate-100"
                 />
                 {probeMessage && (
@@ -531,11 +553,10 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
           {/* Section 2: Tunnel & Quick Settings Tile */}
           <div className="pt-5 border-t border-slate-100 dark:border-slate-800 space-y-4">
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              2. Tünel & Android Quick Settings Karesi
+              2. Tünel &amp; Android Quick Settings Karesi
             </h3>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               {[
-                { key: 'useDtls', label: 'DTLS Hızlandırma (UDP)' },
                 { key: 'splitTunnel', label: 'Split Tunnel (Bölünmüş Tünel)' },
                 { key: 'alwaysOn', label: 'Always-On VPN (Her Zaman Açık)' },
                 { key: 'autoReconnect', label: 'Ağ Değişiminde Yeniden Bağlan' },
@@ -560,7 +581,7 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
                 );
               })}
 
-              <div>
+              <div className="sm:col-span-2">
                 <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
                   Quick Settings Kare Etiketi (maks 24 karakter)
                 </label>
@@ -576,14 +597,14 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
             </div>
           </div>
 
-          {/* Section 3: Per-App Auto-VPN Trigger Rules */}
+          {/* Section 3: Installed Android App Picker (Zero Hardcoded Presets) */}
           <div className="pt-5 border-t border-slate-100 dark:border-slate-800 space-y-4">
             <div>
               <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 3. Uygulama Bazlı Otomatik VPN ({draft.autoTriggerApps.length}/10)
               </h3>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                Seçtiğiniz Android uygulamaları açıldığında VPN otomatik başlatılır.
+                Cihazınızda yüklü uygulamalardan dilediklerinizi seçin; paket adı yazmanız gerekmez.
               </p>
             </div>
 
@@ -605,74 +626,85 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
             </div>
 
             {draft.perAppMode !== 'off' && (
-              <>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {PRESET_ANDROID_APPS.map((app) => {
-                    const selected = draft.autoTriggerApps.includes(app.packageName);
-                    return (
-                      <button
-                        key={app.packageName}
-                        type="button"
-                        onClick={() => togglePresetApp(app.packageName)}
-                        className={`min-h-[44px] px-3 py-2 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors ${
-                          selected
-                            ? 'bg-red-50/70 dark:bg-red-950/30 border-red-300 dark:border-red-800 text-slate-900 dark:text-slate-100'
-                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-                        }`}
-                      >
-                        <span className="min-w-0">
-                          <span className="block text-xs font-medium truncate">{app.label}</span>
-                          <span className="block text-[11px] font-mono text-slate-400 truncate">
-                            {app.packageName}
-                          </span>
-                        </span>
-                        {selected && <Check className="w-4 h-4 text-[#D92D20] shrink-0" />}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={customAppInput}
-                    onChange={(e) => setCustomAppInput(e.target.value)}
-                    placeholder="Özel Android paket adı (örn. com.sirket.erp)"
-                    className="flex-1 min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-mono text-slate-900 dark:text-slate-100"
-                  />
-                  <button
-                    type="button"
-                    onClick={addCustomApp}
-                    className="min-h-[44px] px-4 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-medium whitespace-nowrap"
-                  >
-                    Ekle
-                  </button>
-                </div>
-
-                {draft.autoTriggerApps.some(
-                  (pkg) => !PRESET_ANDROID_APPS.some((p) => p.packageName === pkg),
-                ) && (
+              <div className="space-y-3">
+                {/* Currently Selected Apps */}
+                {draft.autoTriggerApps.length > 0 && (
                   <div className="space-y-1.5">
-                    <p className="text-xs text-slate-500">Özel Eklenen Uygulamalar:</p>
+                    <p className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                      Seçili Uygulamalarınız
+                    </p>
                     <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl">
-                      {draft.autoTriggerApps
-                        .filter((pkg) => !PRESET_ANDROID_APPS.some((p) => p.packageName === pkg))
-                        .map((pkg) => (
-                          <div key={pkg} className="px-3.5 py-2 flex items-center justify-between gap-2 text-xs">
-                            <span className="font-mono text-slate-800 dark:text-slate-200 truncate">{pkg}</span>
-                            <button
-                              type="button"
-                              onClick={() => togglePresetApp(pkg)}
-                              className="text-red-600 hover:underline shrink-0"
-                            >
-                              Kaldır
-                            </button>
-                          </div>
-                        ))}
+                      {draft.autoTriggerApps.map((pkg) => (
+                        <div key={pkg} className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                          <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {appLabelMap.get(pkg) || pkg}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => toggleApp(pkg)}
+                            className="text-red-600 dark:text-red-400 hover:underline shrink-0"
+                          >
+                            Kaldır
+                          </button>
+                        </div>
+                      ))}
                     </div>
                   </div>
                 )}
-              </>
+
+                {/* Real Installed Apps Search & Selection List */}
+                {installedApps.length > 0 ? (
+                  <div className="space-y-2.5">
+                    <div className="relative">
+                      <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={appSearch}
+                        onChange={(e) => setAppSearch(e.target.value)}
+                        placeholder={`Yüklü uygulamalarda ara (${installedApps.length} uygulama)...`}
+                        className="w-full min-h-[44px] pl-10 pr-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+
+                    <div className="max-h-60 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-2 pr-0.5">
+                      {filteredInstalledApps.map((app) => {
+                        const selected = draft.autoTriggerApps.includes(app.packageName);
+                        const atLimit = !selected && draft.autoTriggerApps.length >= 10;
+                        return (
+                          <button
+                            key={app.packageName}
+                            type="button"
+                            disabled={atLimit}
+                            onClick={() => toggleApp(app.packageName)}
+                            className={`min-h-[44px] px-3.5 py-2 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors disabled:opacity-50 ${
+                              selected
+                                ? 'bg-red-50/70 dark:bg-red-950/30 border-red-300 dark:border-red-800 text-slate-900 dark:text-slate-100'
+                                : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            <span className="text-xs font-medium truncate">{app.label}</span>
+                            {selected && <Check className="w-4 h-4 text-[#D92D20] shrink-0" />}
+                          </button>
+                        );
+                      })}
+                      {filteredInstalledApps.length === 0 && (
+                        <p className="col-span-full py-4 text-center text-xs text-slate-500">
+                          Aramanızla eşleşen yüklü uygulama bulunamadı.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-4 flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-400">
+                    <Smartphone className="w-4 h-4 text-slate-400 shrink-0 mt-0.5" />
+                    <span>
+                      {isNativeApp
+                        ? 'Cihazdaki yüklü uygulamalar listelenemedi. Yeni APK derlemesini yüklediğinizde telefon veya tabletinizdeki uygulamalar burada adlarıyla listelenir.'
+                        : 'Cihazınızda yüklü uygulamalar listesi Android APK üzerinden açıldığında otomatik olarak burada görünür.'}
+                    </span>
+                  </div>
+                )}
+              </div>
             )}
           </div>
 
@@ -699,7 +731,7 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
                     addBypassNetwork();
                   }
                 }}
-                placeholder="Wi-Fi SSID adı (örn. Sirket-WiFi-5G)"
+                placeholder="Wi-Fi SSID adı (örn. Ofis-WiFi)"
                 className="flex-1 min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100"
               />
               <button

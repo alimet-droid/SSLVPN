@@ -1,21 +1,5 @@
 import type { VpnProfile } from '../types/vpn';
 
-export function buildSafePortalUrl(profile: VpnProfile): string | null {
-  const host = profile.host.trim();
-  if (!host || !/^[a-zA-Z0-9.-]+$/.test(host)) return null;
-  const port = Math.min(65535, Math.max(1, Math.round(profile.port || 443)));
-  const realm = profile.realm.trim().replace(/^\/+/, '');
-  const portSuffix = port === 443 ? '' : `:${port}`;
-  const pathSuffix = realm ? `/${encodeURI(realm)}` : '/remote/login';
-  try {
-    const parsed = new URL(`https://${host}${portSuffix}${pathSuffix}`);
-    if (parsed.protocol !== 'https:') return null;
-    return parsed.toString();
-  } catch {
-    return null;
-  }
-}
-
 export function buildQuickToggleDeepLink(profileId: string): string {
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   return `${origin}/?shortcut=${encodeURIComponent(profileId)}&action=toggle`;
@@ -23,16 +7,7 @@ export function buildQuickToggleDeepLink(profileId: string): string {
 
 export function generateOpenFortiVpnConf(profile: VpnProfile): string {
   const lines = [
-    `# FortiQuick — OpenConnect (--protocol=fortinet) & openfortivpn yapılandırması`,
-    `# OpenConnect (F-Droid: net.openconnect_vpn.android) ayarları:`,
-    `#   Sunucu: ${profile.host}:${profile.port}${profile.realm ? `/${profile.realm.replace(/^\/+/, '')}` : ''}`,
-    `#   Protokol: Fortinet SSL VPN (--protocol=fortinet)`,
-    `#   Kullanıcı Adı: ${profile.username || '<kullanici_adiniz>'}`,
-    `#`,
-    `# CLI komutu:`,
-    `#   openconnect --protocol=fortinet ${profile.host}:${profile.port}${profile.realm ? `/${profile.realm.replace(/^\/+/, '')}` : ''}${profile.username ? ` --user=${profile.username}` : ''}${profile.trustedCert ? ` --servercert=pin-sha256:${profile.trustedCert.replace(/:/g, '').toLowerCase()}` : ''}`,
-    ``,
-    `# openfortivpn.conf:`,
+    `# FortiQuick — openfortivpn yapılandırması`,
     `host = ${profile.host}`,
     `port = ${profile.port}`,
   ];
@@ -55,7 +30,7 @@ export function generateTermuxWidgetScript(profile: VpnProfile): string {
 
   return `#!/data/data/com.termux/files/usr/bin/bash
 # Kaydedilecek konum: ~/.shortcuts/fortiquick-${confSlug}.sh
-# Bağımsız SSL VPN — FortiClient gerektirmez (openfortivpn + Wi-Fi pas geçme)
+# Bağımsız SSL VPN (openfortivpn + Wi-Fi pas geçme)
 
 PROFILE_NAME="${profile.name.replace(/"/g, '\\"')}"
 CONF_FILE="$HOME/.config/openfortivpn/${confSlug}.conf"
@@ -106,15 +81,6 @@ export function generateMacroDroidConfig(profile: VpnProfile): string {
       bypassSsids: profile.bypassNetworks,
       onTrustedWifiConnected: 'STOP_OR_BYPASS_VPN',
     },
-    setupSteps: [
-      'FortiQuick APK kurulduğunda Bildirim Panelinde yerleşik Quick Settings karesi otomatik görünür (FortiClient gerekmez).',
-      profile.autoTriggerApps.length > 0
-        ? `Uygulama Tetikleyici (MacroDroid / Tasker): ${profile.autoTriggerApps.join(', ')} açıldığında com.fortiquick.android.ACTION_CONNECT yayınını tetikleyin.`
-        : 'Uygulama Tetikleyici: İstediğiniz iş uygulamalarını seçip profili güncelleyin.',
-      profile.bypassNetworks.length > 0
-        ? `Güvenilen Ağ Pas Geçme: ${profile.bypassNetworks.join(', ')} Wi-Fi ağlarında tünel otomatik pas geçilir.`
-        : 'Güvenilen Ağ Pas Geçme: Ofis Wi-Fi SSID adını profile ekleyin.',
-    ],
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -123,8 +89,7 @@ export function generateAndroidVpnSummaryKotlin(profile: VpnProfile): string {
   const appSet = profile.autoTriggerApps.map((a) => `"${a}"`).join(', ');
   const ssidSet = profile.bypassNetworks.map((s) => `"${s}"`).join(', ');
 
-  return `// Bağımsız Android VpnService + Quick Settings Karesi (FortiClient Gerektirmez)
-// Dosya: android-app/app/src/main/java/com/fortiquick/android/SslVpnTunnelService.kt
+  return `// Bağımsız Android VpnService + Quick Settings Karesi
 // Profil: ${profile.name} (${profile.host}:${profile.port})
 
 val profileConfig = LocalVpnProfile(
@@ -142,19 +107,70 @@ val profileConfig = LocalVpnProfile(
     autoTriggerApps = listOf(${appSet}),
     bypassNetworks = listOf(${ssidSet})
 )
-// Kimlik doğrulama: Kullanıcı adı + Android Keystore (AES-256-GCM) ile cihazda şifreli parola
-// Protokol: Doğrudan HTTPS /remote/logincheck -> SVPNCOOKIE -> /remote/sslvpn-tunnel (Android VpnService)
 `;
 }
 
-export function downloadTextFile(filename: string, content: string, mimeType = 'text/plain;charset=utf-8'): void {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(url);
+export interface DownloadResult {
+  ok: boolean;
+  message: string;
+}
+
+export function downloadTextFile(
+  filename: string,
+  content: string,
+  mimeType = 'text/plain;charset=utf-8',
+): DownloadResult {
+  // Native Android WebView bridge saves directly into Android Downloads folder
+  if (typeof window !== 'undefined') {
+    const bridge = (
+      window as unknown as {
+        FortiQuickAndroid?: {
+          saveExportFile?: (name: string, body: string, mime: string) => string;
+        };
+      }
+    ).FortiQuickAndroid;
+
+    if (bridge?.saveExportFile) {
+      try {
+        const raw = bridge.saveExportFile(filename, content, mimeType);
+        const res = JSON.parse(raw) as { ok?: boolean; location?: string; error?: string };
+        if (res.ok) {
+          return {
+            ok: true,
+            message: `Dosya kaydedildi: ${res.location || filename}`,
+          };
+        }
+        return {
+          ok: false,
+          message: res.error || 'Dosya kaydedilemedi.',
+        };
+      } catch {
+        return {
+          ok: false,
+          message: 'Android indirme köprüsü dosya kaydedemedi.',
+        };
+      }
+    }
+  }
+
+  try {
+    const blob = new Blob([content], { type: mimeType });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return {
+      ok: true,
+      message: `${filename} indirildi.`,
+    };
+  } catch {
+    return {
+      ok: false,
+      message: 'Dosya indirilemedi.',
+    };
+  }
 }

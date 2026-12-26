@@ -10,17 +10,12 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 
 /**
- * Native Android Quick Settings Tile supporting both:
- * 1. Built-in SslVpnTunnelService (standalone HDLC/PPP-over-TLS VpnService)
- * 2. OpenConnect (F-Droid net.openconnect_vpn.android) with Trusted Wi-Fi Bypass
+ * Native Android Quick Settings Tile toggling our standalone SslVpnTunnelService
+ * with automatic Trusted Wi-Fi Bypass.
  */
 class FortiQuickTileService : TileService() {
 
     companion object {
-        const val PREF_ENGINE = "vpn_engine_mode"
-        const val ENGINE_BUILTIN = "builtin"
-        const val ENGINE_OPENCONNECT = "openconnect"
-
         fun requestTileSync(ctx: Context) {
             try {
                 requestListeningState(ctx, ComponentName(ctx, FortiQuickTileService::class.java))
@@ -53,22 +48,6 @@ class FortiQuickTileService : TileService() {
                 updateTile()
             }
             return
-        }
-
-        val engine = getSharedPreferences("fortiquick_standalone_prefs", Context.MODE_PRIVATE)
-            .getString(PREF_ENGINE, ENGINE_BUILTIN) ?: ENGINE_BUILTIN
-
-        if (engine == ENGINE_OPENCONNECT) {
-            val ocIntent = packageManager.getLaunchIntentForPackage("net.openconnect_vpn.android")
-                ?: packageManager.getLaunchIntentForPackage("app.openconnect")
-            if (ocIntent != null) {
-                qsTile?.apply {
-                    state = if (state == Tile.STATE_ACTIVE) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
-                    updateTile()
-                }
-                openIntentAndCollapse(ocIntent)
-                return
-            }
         }
 
         // Built-in standalone VpnService toggle

@@ -2,13 +2,14 @@ package com.fortiquick.android
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.content.Context
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -20,6 +21,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 class MainActivity : AppCompatActivity() {
 
@@ -65,7 +67,7 @@ class MainActivity : AppCompatActivity() {
                 ): Boolean {
                     val uri = request?.url ?: return false
                     val host = uri.host?.lowercase() ?: ""
-                    if (uri.scheme == "https" && !host.endsWith(".run.app") && !host.contains("google.com") && !host.contains("firebaseapp.com")) {
+                    if (uri.scheme == "https" && !host.endsWith(".run.app")) {
                         startActivity(Intent(Intent.ACTION_VIEW, uri))
                         return true
                     }
@@ -127,14 +129,30 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun findOpenConnectPackage(): String? {
-        val candidates = listOf("net.openconnect_vpn.android", "app.openconnect")
-        for (pkg in candidates) {
-            if (packageManager.getLaunchIntentForPackage(pkg) != null) {
-                return pkg
-            }
+    private fun listInstalledLauncherApps(): List<Pair<String, String>> {
+        val pm = packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
         }
-        return null
+        val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(mainIntent, 0)
+        }
+
+        val map = LinkedHashMap<String, String>()
+        for (ri in resolved) {
+            val pkg = ri.activityInfo?.packageName ?: continue
+            if (pkg == packageName) continue
+            if (map.containsKey(pkg)) continue
+            val label = ri.loadLabel(pm)?.toString()?.trim().orEmpty().ifBlank { pkg }
+            map[pkg] = label
+        }
+
+        return map.entries
+            .map { it.value to it.key }
+            .sortedBy { it.first.lowercase() }
     }
 
     inner class NativeVpnBridge {
@@ -142,38 +160,64 @@ class MainActivity : AppCompatActivity() {
         fun isNativeApp(): Boolean = true
 
         @JavascriptInterface
-        fun isOpenConnectInstalled(): Boolean = findOpenConnectPackage() != null
-
-        @JavascriptInterface
-        fun setEngineMode(mode: String) {
-            val safeMode = if (mode == FortiQuickTileService.ENGINE_OPENCONNECT) {
-                FortiQuickTileService.ENGINE_OPENCONNECT
-            } else {
-                FortiQuickTileService.ENGINE_BUILTIN
+        fun getInstalledAppsJson(): String {
+            return try {
+                val arr = JSONArray()
+                for ((label, pkg) in listInstalledLauncherApps()) {
+                    arr.put(
+                        JSONObject().apply {
+                            put("label", label)
+                            put("packageName", pkg)
+                        }
+                    )
+                }
+                arr.toString()
+            } catch (_: Exception) {
+                "[]"
             }
-            getSharedPreferences("fortiquick_standalone_prefs", Context.MODE_PRIVATE)
-                .edit()
-                .putString(FortiQuickTileService.PREF_ENGINE, safeMode)
-                .apply()
-            FortiQuickTileService.requestTileSync(applicationContext)
         }
 
         @JavascriptInterface
-        fun launchOpenConnect() {
-            runOnUiThread {
-                val pkg = findOpenConnectPackage()
-                val intent = if (pkg != null) {
-                    packageManager.getLaunchIntentForPackage(pkg)
+        fun saveExportFile(filename: String, content: String, mimeType: String): String {
+            val safeName = filename.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "fortiquick.txt" }
+            val cleanMime = mimeType.substringBefore(';').trim().ifBlank { "text/plain" }
+            return try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                        put(MediaStore.Downloads.MIME_TYPE, cleanMime)
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: return JSONObject().put("ok", false).put("error", "İndirilenler klasörü açılamadı.").toString()
+
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(content.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    }
+                    values.clear()
+                    values.put(MediaStore.Downloads.IS_PENDING, 0)
+                    contentResolver.update(uri, values, null, null)
+
+                    JSONObject()
+                        .put("ok", true)
+                        .put("location", "İndirilenler/$safeName")
+                        .toString()
                 } else {
-                    Intent(
-                        Intent.ACTION_VIEW,
-                        Uri.parse("https://f-droid.org/packages/net.openconnect_vpn.android/")
-                    )
+                    val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+                    val file = File(dir, safeName)
+                    file.writeText(content, Charsets.UTF_8)
+                    JSONObject()
+                        .put("ok", true)
+                        .put("location", file.absolutePath)
+                        .toString()
                 }
-                if (intent != null) {
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    startActivity(intent)
-                }
+            } catch (e: Exception) {
+                JSONObject()
+                    .put("ok", false)
+                    .put("error", e.message ?: "Dosya kaydedilemedi.")
+                    .toString()
             }
         }
 
@@ -254,7 +298,6 @@ class MainActivity : AppCompatActivity() {
                 put("detail", SslVpnTunnelService.statusDetail)
                 put("ip", SslVpnTunnelService.assignedTunnelIp)
                 put("profileId", SslVpnTunnelService.activeProfileId)
-                put("openConnectInstalled", findOpenConnectPackage() != null)
                 put("logs", JSONArray(SslVpnTunnelService.diagnosticLogs.toList()))
             }.toString()
         }
