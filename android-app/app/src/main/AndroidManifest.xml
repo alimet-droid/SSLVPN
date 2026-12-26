@@ -14,6 +14,11 @@
         android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
 
+    <queries>
+        <package android:name="net.openconnect_vpn.android" />
+        <package android:name="app.openconnect" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@drawable/ic_qs_fortiquick"

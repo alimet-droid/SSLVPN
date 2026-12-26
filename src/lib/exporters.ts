@@ -23,8 +23,16 @@ export function buildQuickToggleDeepLink(profileId: string): string {
 
 export function generateOpenFortiVpnConf(profile: VpnProfile): string {
   const lines = [
-    `# FortiQuick — Bağımsız openfortivpn yapılandırması (${profile.name})`,
-    `# FortiClient kurulumu gerektirmez — kullanıcı adı ve parola ile bağlanır`,
+    `# FortiQuick — OpenConnect (--protocol=fortinet) & openfortivpn yapılandırması`,
+    `# OpenConnect (F-Droid: net.openconnect_vpn.android) ayarları:`,
+    `#   Sunucu: ${profile.host}:${profile.port}${profile.realm ? `/${profile.realm.replace(/^\/+/, '')}` : ''}`,
+    `#   Protokol: Fortinet SSL VPN (--protocol=fortinet)`,
+    `#   Kullanıcı Adı: ${profile.username || '<kullanici_adiniz>'}`,
+    `#`,
+    `# CLI komutu:`,
+    `#   openconnect --protocol=fortinet ${profile.host}:${profile.port}${profile.realm ? `/${profile.realm.replace(/^\/+/, '')}` : ''}${profile.username ? ` --user=${profile.username}` : ''}${profile.trustedCert ? ` --servercert=pin-sha256:${profile.trustedCert.replace(/:/g, '').toLowerCase()}` : ''}`,
+    ``,
+    `# openfortivpn.conf:`,
     `host = ${profile.host}`,
     `port = ${profile.port}`,
   ];

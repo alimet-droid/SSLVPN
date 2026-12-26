@@ -25,16 +25,21 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
 
 /**
- * Independent Android VpnService implementing the open-protocol SSL VPN tunnel
- * (HTTPS logincheck + SVPNCOOKIE + XML tunnel parameters + PPP-over-TLS 0x5050 framing).
- * Requires zero third-party vendor VPN apps.
+ * Independent Android VpnService implementing the open-protocol FortiGate SSL VPN handshake:
+ * 1. GET /remote/login + POST /remote/logincheck -> SVPNCOOKIE
+ * 2. GET /remote/fortisslvpn_xml -> DNS & split routes
+ * 3. GET /remote/sslvpn-tunnel -> 6-byte 0x5050 header wrapping RFC 1662 async HDLC PPP frames
+ *    (0x7E flags, 0x7D byte-stuffing, CCITT CRC-16 FCS)
+ * 4. LCP (0xC021) + IPCP (0x8021) IP/DNS negotiation -> Android TUN interface IPv4 pump
  */
 class SslVpnTunnelService : VpnService() {
 
@@ -45,6 +50,7 @@ class SslVpnTunnelService : VpnService() {
 
         private const val CHANNEL_ID = "fortiquick_vpn_channel"
         private const val NOTIFICATION_ID = 4041
+        private const val USER_AGENT = "Mozilla/5.0 (Linux; Android 14) OpenConnect-Compatible/1.0"
 
         @Volatile
         var currentState: String = "DISCONNECTED"
@@ -62,6 +68,15 @@ class SslVpnTunnelService : VpnService() {
         var activeProfileId: String = ""
             private set
 
+        val diagnosticLogs = CopyOnWriteArrayList<String>()
+
+        fun appendDiag(msg: String) {
+            if (diagnosticLogs.size > 30) {
+                diagnosticLogs.removeAt(0)
+            }
+            diagnosticLogs.add(msg)
+        }
+
         fun findMatchingBypassSsid(ctx: Context, bypassNetworks: List<String>): String? {
             if (bypassNetworks.isEmpty()) return null
             return try {
@@ -73,6 +88,23 @@ class SslVpnTunnelService : VpnService() {
             } catch (_: SecurityException) {
                 null
             }
+        }
+
+        // RFC 1662 PPP CCITT CRC-16 FCS lookup table
+        private val FCS_TABLE = IntArray(256) { i ->
+            var v = i
+            repeat(8) {
+                v = if ((v and 1) != 0) (v ushr 1) xor 0x8408 else (v ushr 1)
+            }
+            v and 0xFFFF
+        }
+
+        private fun computeFcs16(data: ByteArray, offset: Int, len: Int): Int {
+            var fcs = 0xFFFF
+            for (i in offset until offset + len) {
+                fcs = (fcs ushr 8) xor FCS_TABLE[(fcs xor (data[i].toInt() and 0xFF)) and 0xFF]
+            }
+            return fcs xor 0xFFFF
         }
     }
 
@@ -99,6 +131,8 @@ class SslVpnTunnelService : VpnService() {
 
                 val bypassMatch = findMatchingBypassSsid(this, profile.bypassNetworks)
                 if (bypassMatch != null) {
+                    diagnosticLogs.clear()
+                    appendDiag("Güvenilen Wi-Fi ($bypassMatch) algılandı -> VPN pas geçildi.")
                     updateState("BYPASSED", "Güvenilen ağ ($bypassMatch) — VPN pas geçildi")
                     stopSelf()
                     return START_NOT_STICKY
@@ -158,6 +192,7 @@ class SslVpnTunnelService : VpnService() {
             override fun onAvailable(network: Network) {
                 val matched = findMatchingBypassSsid(this@SslVpnTunnelService, profile.bypassNetworks)
                 if (matched != null && running.get()) {
+                    appendDiag("Güvenilen Wi-Fi ($matched) bağlandı -> tünel kapatılıyor.")
                     stopTunnel("Güvenilen ağ ($matched) algılandı — pas geçildi")
                     updateState("BYPASSED", "Güvenilen ağ ($matched) — pas geçildi")
                     stopSelf()
@@ -168,7 +203,6 @@ class SslVpnTunnelService : VpnService() {
         try {
             cm.registerNetworkCallback(req, cb)
         } catch (_: Exception) {
-            // Ignore registration failure
         }
     }
 
@@ -178,32 +212,37 @@ class SslVpnTunnelService : VpnService() {
         try {
             cm?.unregisterNetworkCallback(cb)
         } catch (_: Exception) {
-            // Ignore
         }
         networkCallback = null
     }
 
     private fun startTunnel(profile: LocalVpnProfile, password: String) {
         stopTunnelInternal()
+        diagnosticLogs.clear()
         running.set(true)
         activeProfileId = profile.id
         updateState("CONNECTING", "${profile.host}:${profile.port} doğrulaması yapılıyor...")
 
         workerThread = Thread {
             try {
+                appendDiag("1. TLS bağlanıyor: ${profile.host}:${profile.port}")
                 val sslFactory = createSslSocketFactory(profile.trustedCert, profile.ignoreInvalidCert)
 
-                // 1. Authenticate with username + password via HTTPS POST /remote/logincheck
+                // Step 1: Login via /remote/logincheck to obtain SVPNCOOKIE
+                appendDiag("2. /remote/logincheck kimlik doğrulaması...")
                 val svpnCookie = authenticateSslVpn(sslFactory, profile, password)
-                    ?: throw IllegalStateException("Kullanıcı adı veya parola reddedildi (SVPNCOOKIE alınamadı).")
+                appendDiag("2. SVPNCOOKIE alındı.")
 
-                // 2. Fetch tunnel XML configuration (assigned IP, DNS, split routes)
+                // Step 2: Fetch XML tunnel parameters (DNS, split routes, optional assigned-addr)
+                appendDiag("3. /remote/fortisslvpn_xml yapılandırması okunuyor...")
                 val xmlConfig = fetchTunnelXml(sslFactory, profile, svpnCookie)
-                val assignedIp = extractXmlTag(xmlConfig, "assigned-addr") ?: "10.212.134.200"
-                val dnsServer = extractXmlTag(xmlConfig, "dns-server") ?: "1.1.1.1"
+                val xmlIp = extractXmlTag(xmlConfig, "assigned-addr")
+                val xmlDns = extractXmlTag(xmlConfig, "dns-server") ?: "1.1.1.1"
                 val splitRoutes = extractSplitRoutes(xmlConfig)
+                appendDiag("3. XML: ip=${xmlIp ?: "IPCP bekleniyor"}, dns=$xmlDns, rota=${splitRoutes.size}")
 
-                // 3. Open persistent /remote/sslvpn-tunnel TLS stream
+                // Step 3: Open persistent /remote/sslvpn-tunnel TLS stream
+                appendDiag("4. /remote/sslvpn-tunnel açılıyor...")
                 val sock = (sslFactory.createSocket(profile.host, profile.port) as SSLSocket).apply {
                     soTimeout = 30_000
                     startHandshake()
@@ -217,6 +256,7 @@ class SslVpnTunnelService : VpnService() {
                 val tunnelReq = buildString {
                     append("GET /remote/sslvpn-tunnel HTTP/1.1\r\n")
                     append("Host: sslvpn\r\n")
+                    append("User-Agent: $USER_AGENT\r\n")
                     append("Cookie: SVPNCOOKIE=$svpnCookie\r\n")
                     append("Connection: keep-alive\r\n\r\n")
                 }
@@ -224,43 +264,45 @@ class SslVpnTunnelService : VpnService() {
                 out.flush()
 
                 val statusLine = readHttpHeaders(input)
+                appendDiag("4. Tünel yanıtı: $statusLine")
                 if (!statusLine.contains("200")) {
-                    throw IllegalStateException("SSL VPN tüneli açılamadı ($statusLine).")
+                    throw IllegalStateException("SSL VPN tüneli reddedildi ($statusLine).")
                 }
 
-                // 4. Establish Android VpnService TUN interface
+                // Step 4: Perform RFC 1662 HDLC PPP LCP + IPCP negotiation to obtain real IP & DNS
+                appendDiag("5. PPP LCP / IPCP el sıkışması başlıyor...")
+                val negotiated = negotiatePppAndIpcp(input, out, xmlIp, xmlDns)
+                appendDiag("5. IP alındı: ${negotiated.ip}, DNS: ${negotiated.dns}")
+
+                // Step 5: Establish Android VpnService TUN interface
                 val builder = Builder()
                     .setSession(profile.name)
                     .setMtu(1354)
-                    .addAddress(assignedIp, 32)
-                    .addDnsServer(dnsServer)
+                    .addAddress(negotiated.ip, 32)
+                    .addDnsServer(negotiated.dns)
 
                 if (profile.splitTunnel && splitRoutes.isNotEmpty()) {
                     for ((netIp, prefix) in splitRoutes) {
                         try {
                             builder.addRoute(netIp, prefix)
                         } catch (_: Exception) {
-                            // Skip invalid route
                         }
                     }
                 } else {
                     builder.addRoute("0.0.0.0", 0)
                 }
 
-                // Per-App VPN routing built into native Android VpnService
                 if (profile.perAppMode == "split_only" && profile.autoTriggerApps.isNotEmpty()) {
                     for (pkg in profile.autoTriggerApps) {
                         try {
                             builder.addAllowedApplication(pkg)
                         } catch (_: Exception) {
-                            // App not installed on device
                         }
                     }
                 } else {
                     try {
                         builder.addDisallowedApplication(packageName)
                     } catch (_: Exception) {
-                        // Ignore
                     }
                 }
 
@@ -268,14 +310,22 @@ class SslVpnTunnelService : VpnService() {
                     ?: throw IllegalStateException("Android VPN arayüzü oluşturulamadı.")
                 vpnInterface = tun
 
-                updateState("CONNECTED", "Bağlı · $assignedIp", assignedIp)
-                updateNotification(profile.name, "Bağlı · $assignedIp (${profile.host})")
+                appendDiag("6. Tünel aktif! (${negotiated.ip})")
+                updateState("CONNECTED", "Bağlı · ${negotiated.ip}", negotiated.ip)
+                updateNotification(profile.name, "Bağlı · ${negotiated.ip} (${profile.host})")
 
-                // 5. Perform PPP-over-TLS LCP/IPCP negotiation & IPv4 packet forwarding
-                runPppTunnelLoop(tun, input, out)
+                // Step 6: Bidirectional IPv4 packet forwarding over HDLC-wrapped 0x5050 frames
+                runDataLoop(tun, input, out)
             } catch (e: Exception) {
+                val reason = when {
+                    e.message?.contains("Trust anchor", ignoreCase = true) == true ||
+                        e.message?.contains("CertPathValidator", ignoreCase = true) == true ->
+                        "Kurumsal SSL sertifikası doğrulanamadı. Profil ayarlarından 'Öz-İmzalı Sertifika Uyarısını Gizle' seçeneğini açın veya sertifika SHA-256 parmak izini çekin."
+                    else -> e.message ?: "SSL VPN bağlantı hatası."
+                }
+                appendDiag("HATA: $reason")
                 if (running.get()) {
-                    updateState("ERROR", e.message ?: "SSL VPN bağlantı hatası.")
+                    updateState("ERROR", reason)
                 }
             } finally {
                 stopTunnelInternal()
@@ -290,13 +340,35 @@ class SslVpnTunnelService : VpnService() {
         }
     }
 
+    private fun hostHeader(profile: LocalVpnProfile): String {
+        return if (profile.port == 443) profile.host else "${profile.host}:${profile.port}"
+    }
+
     private fun authenticateSslVpn(
-        factory: javax.net.ssl.SSLSocketFactory,
+        factory: SSLSocketFactory,
         profile: LocalVpnProfile,
         password: String
-    ): String? {
+    ): String {
+        // Warm-up GET /remote/login (required by some FortiOS firmware versions)
+        try {
+            val warm = (factory.createSocket(profile.host, profile.port) as SSLSocket).apply {
+                soTimeout = 8_000
+                startHandshake()
+            }
+            protect(warm)
+            warm.use { s ->
+                val realmPath = if (profile.realm.isNotBlank()) "/${profile.realm.trim('/')}" else "/remote/login"
+                val getReq = "GET $realmPath HTTP/1.1\r\nHost: ${hostHeader(profile)}\r\nUser-Agent: $USER_AGENT\r\nConnection: close\r\n\r\n"
+                s.outputStream.write(getReq.toByteArray(Charsets.US_ASCII))
+                s.outputStream.flush()
+                s.inputStream.read(ByteArray(1024))
+            }
+        } catch (_: Exception) {
+            // Continue to logincheck
+        }
+
         val sock = (factory.createSocket(profile.host, profile.port) as SSLSocket).apply {
-            soTimeout = 10_000
+            soTimeout = 12_000
             startHandshake()
         }
         protect(sock)
@@ -307,6 +379,7 @@ class SslVpnTunnelService : VpnService() {
             val body = buildString {
                 append("ajax=1&username=").append(encUser)
                 append("&credential=").append(encPass)
+                append("&just_logged_in=1")
                 if (encRealm.isNotEmpty()) {
                     append("&realm=").append(encRealm)
                 }
@@ -314,7 +387,8 @@ class SslVpnTunnelService : VpnService() {
             val bodyBytes = body.toByteArray(Charsets.UTF_8)
             val req = buildString {
                 append("POST /remote/logincheck HTTP/1.1\r\n")
-                append("Host: ${profile.host}\r\n")
+                append("Host: ${hostHeader(profile)}\r\n")
+                append("User-Agent: $USER_AGENT\r\n")
                 append("Content-Type: application/x-www-form-urlencoded\r\n")
                 append("Content-Length: ${bodyBytes.size}\r\n")
                 append("Connection: close\r\n\r\n")
@@ -327,12 +401,18 @@ class SslVpnTunnelService : VpnService() {
             val match = Regex("Set-Cookie:\\s*SVPNCOOKIE=([^;\\r\\n]+)", RegexOption.IGNORE_CASE)
                 .find(response)
             val cookie = match?.groupValues?.getOrNull(1)?.trim()
-            if (cookie.isNullOrEmpty() || cookie == "deleted") null else cookie
+            if (cookie.isNullOrEmpty() || cookie == "deleted") {
+                if (response.contains("token", ignoreCase = true) || response.contains("ret=2")) {
+                    throw IllegalStateException("Sunucu ek doğrulama (2FA / Token) istiyor.")
+                }
+                throw IllegalStateException("Kullanıcı adı veya parola kabul edilmedi (SVPNCOOKIE dönmedi).")
+            }
+            cookie
         }
     }
 
     private fun fetchTunnelXml(
-        factory: javax.net.ssl.SSLSocketFactory,
+        factory: SSLSocketFactory,
         profile: LocalVpnProfile,
         cookie: String
     ): String {
@@ -345,7 +425,8 @@ class SslVpnTunnelService : VpnService() {
             sock.use { s ->
                 val req = buildString {
                     append("GET /remote/fortisslvpn_xml HTTP/1.1\r\n")
-                    append("Host: ${profile.host}\r\n")
+                    append("Host: ${hostHeader(profile)}\r\n")
+                    append("User-Agent: $USER_AGENT\r\n")
                     append("Cookie: SVPNCOOKIE=$cookie\r\n")
                     append("Connection: close\r\n\r\n")
                 }
@@ -358,7 +439,142 @@ class SslVpnTunnelService : VpnService() {
         }
     }
 
-    private fun runPppTunnelLoop(
+    private data class NegotiatedParams(val ip: String, val dns: String)
+
+    private fun negotiatePppAndIpcp(
+        tlsIn: BufferedInputStream,
+        tlsOut: OutputStream,
+        fallbackIp: String?,
+        fallbackDns: String
+    ): NegotiatedParams {
+        var lcpId = 1
+        var ipcpId = 1
+        var lcpDone = false
+        var ipcpReqSent = false
+        var assignedIp = if (!fallbackIp.isNullOrBlank() && fallbackIp != "0.0.0.0") fallbackIp else "0.0.0.0"
+        var assignedDns = fallbackDns
+
+        // Send initial LCP Configure-Request (MRU=1354)
+        sendPppPacket(
+            tlsOut,
+            0xC021,
+            byteArrayOf(0x01, (lcpId++).toByte(), 0x00, 0x08, 0x01, 0x04, 0x05, 0x4A)
+        )
+
+        val deadline = System.currentTimeMillis() + 12_000L
+        while (running.get() && System.currentTimeMillis() < deadline) {
+            val ppp = readFortiPppFrame(tlsIn) ?: break
+            if (ppp.size < 2) continue
+            val proto = ((ppp[0].toInt() and 0xFF) shl 8) or (ppp[1].toInt() and 0xFF)
+            val payload = ppp.copyOfRange(2, ppp.size)
+            if (payload.size < 4) continue
+            val code = payload[0].toInt() and 0xFF
+
+            when (proto) {
+                0xC021 -> { // LCP
+                    when (code) {
+                        0x01 -> { // Configure-Request from FortiGate -> ACK it
+                            val ack = payload.copyOf()
+                            ack[0] = 0x02
+                            sendPppPacket(tlsOut, 0xC021, ack)
+                            if (!ipcpReqSent) {
+                                ipcpReqSent = true
+                                sendIpcpRequest(tlsOut, ipcpId++, assignedIp, "0.0.0.0")
+                            }
+                        }
+                        0x02 -> { // Configure-Ack for our LCP
+                            lcpDone = true
+                            if (!ipcpReqSent) {
+                                ipcpReqSent = true
+                                sendIpcpRequest(tlsOut, ipcpId++, assignedIp, "0.0.0.0")
+                            }
+                        }
+                        0x03, 0x04 -> { // Nak / Reject -> send minimal empty LCP req
+                            sendPppPacket(tlsOut, 0xC021, byteArrayOf(0x01, (lcpId++).toByte(), 0x00, 0x04))
+                        }
+                        0x09 -> { // Echo-Request -> Echo-Reply
+                            val reply = payload.copyOf()
+                            reply[0] = 0x0A
+                            sendPppPacket(tlsOut, 0xC021, reply)
+                        }
+                    }
+                }
+                0x8021 -> { // IPCP
+                    when (code) {
+                        0x01 -> { // FortiGate IPCP Configure-Request -> ACK
+                            val ack = payload.copyOf()
+                            ack[0] = 0x02
+                            sendPppPacket(tlsOut, 0x8021, ack)
+                        }
+                        0x03 -> { // FortiGate IPCP Configure-Nak -> contains our real assigned IP & DNS!
+                            val parsed = parseIpcpOptions(payload)
+                            if (parsed.first != null) assignedIp = parsed.first!!
+                            if (parsed.second != null) assignedDns = parsed.second!!
+                            sendIpcpRequest(tlsOut, ipcpId++, assignedIp, assignedDns)
+                        }
+                        0x02 -> { // FortiGate IPCP Configure-Ack -> IPCP complete!
+                            val parsed = parseIpcpOptions(payload)
+                            if (parsed.first != null && parsed.first != "0.0.0.0") assignedIp = parsed.first!!
+                            if (parsed.second != null && parsed.second != "0.0.0.0") assignedDns = parsed.second!!
+                            if (assignedIp != "0.0.0.0") {
+                                return NegotiatedParams(assignedIp, assignedDns)
+                            }
+                        }
+                    }
+                }
+            }
+            if (lcpDone && assignedIp != "0.0.0.0" && ipcpId > 2) {
+                return NegotiatedParams(assignedIp, assignedDns)
+            }
+        }
+
+        if (assignedIp != "0.0.0.0") {
+            return NegotiatedParams(assignedIp, assignedDns)
+        }
+        throw IllegalStateException("PPP/IPCP üzerinden VPN IP adresi alınamadı. OpenConnect (F-Droid) motorunu deneyebilirsiniz.")
+    }
+
+    private fun sendIpcpRequest(out: OutputStream, id: Int, ip: String, dns: String) {
+        val ipBytes = parseIpv4Bytes(ip)
+        val dnsBytes = parseIpv4Bytes(dns)
+        val payload = byteArrayOf(
+            0x01, id.toByte(), 0x00, 0x10,
+            0x03, 0x06, ipBytes[0], ipBytes[1], ipBytes[2], ipBytes[3],
+            0x81.toByte(), 0x06, dnsBytes[0], dnsBytes[1], dnsBytes[2], dnsBytes[3]
+        )
+        sendPppPacket(out, 0x8021, payload)
+    }
+
+    private fun parseIpcpOptions(payload: ByteArray): Pair<String?, String?> {
+        var ip: String? = null
+        var dns: String? = null
+        var i = 4
+        while (i + 2 <= payload.size) {
+            val optType = payload[i].toInt() and 0xFF
+            val optLen = payload[i + 1].toInt() and 0xFF
+            if (optLen < 2 || i + optLen > payload.size) break
+            if (optLen == 6) {
+                val addr = "${payload[i + 2].toInt() and 0xFF}.${payload[i + 3].toInt() and 0xFF}.${payload[i + 4].toInt() and 0xFF}.${payload[i + 5].toInt() and 0xFF}"
+                if (optType == 3) ip = addr
+                if (optType == 129) dns = addr
+            }
+            i += optLen
+        }
+        return ip to dns
+    }
+
+    private fun parseIpv4Bytes(ip: String): ByteArray {
+        val parts = ip.split(".").mapNotNull { it.toIntOrNull() }
+        if (parts.size != 4) return byteArrayOf(0, 0, 0, 0)
+        return byteArrayOf(
+            (parts[0] and 0xFF).toByte(),
+            (parts[1] and 0xFF).toByte(),
+            (parts[2] and 0xFF).toByte(),
+            (parts[3] and 0xFF).toByte()
+        )
+    }
+
+    private fun runDataLoop(
         tun: ParcelFileDescriptor,
         tlsIn: BufferedInputStream,
         tlsOut: OutputStream
@@ -366,74 +582,43 @@ class SslVpnTunnelService : VpnService() {
         val tunIn = FileInputStream(tun.fileDescriptor)
         val tunOut = FileOutputStream(tun.fileDescriptor)
 
-        // Send initial PPP LCP Configure-Request (protocol 0xC021)
-        val lcpReq = byteArrayOf(
-            0xFF.toByte(), 0x03, 0xC0.toByte(), 0x21,
-            0x01, 0x01, 0x00, 0x04
-        )
-        writeFortiPppFrame(tlsOut, lcpReq)
-
-        // Thread 1: TUN -> TLS (encapsulate IPv4 packets in PPP 0x0021 + 0x5050 header)
         val uplink = Thread {
             val buf = ByteArray(2048)
             try {
                 while (running.get()) {
                     val len = tunIn.read(buf)
                     if (len <= 0) continue
-                    val pppPacket = ByteArray(len + 4)
-                    pppPacket[0] = 0xFF.toByte()
-                    pppPacket[1] = 0x03
-                    pppPacket[2] = 0x00
-                    pppPacket[3] = 0x21
-                    System.arraycopy(buf, 0, pppPacket, 4, len)
+                    val ipPayload = buf.copyOf(len)
                     synchronized(tlsOut) {
-                        writeFortiPppFrame(tlsOut, pppPacket)
+                        sendPppPacket(tlsOut, 0x0021, ipPayload)
                     }
                 }
             } catch (_: Exception) {
-                // Socket or TUN closed
             }
         }.apply {
             name = "FortiQuick-Uplink"
             start()
         }
 
-        // Thread 2 (current): TLS -> TUN (decode 6-byte 0x5050 frames, handle LCP/IPCP & write IPv4 to TUN)
         try {
-            val hdr = ByteArray(6)
             while (running.get()) {
-                if (!readExact(tlsIn, hdr, 6)) break
-                val payloadLen = ((hdr[4].toInt() and 0xFF) shl 8) or (hdr[5].toInt() and 0xFF)
-                if (payloadLen <= 0 || payloadLen > 4096) continue
-                val frame = ByteArray(payloadLen)
-                if (!readExact(tlsIn, frame, payloadLen)) break
-
-                var offset = 0
-                if (frame.size >= 2 && frame[0] == 0xFF.toByte() && frame[1] == 0x03.toByte()) {
-                    offset = 2
-                }
-                if (frame.size < offset + 2) continue
-                val proto = ((frame[offset].toInt() and 0xFF) shl 8) or (frame[offset + 1].toInt() and 0xFF)
-                val dataOffset = offset + 2
+                val ppp = readFortiPppFrame(tlsIn) ?: break
+                if (ppp.size < 2) continue
+                val proto = ((ppp[0].toInt() and 0xFF) shl 8) or (ppp[1].toInt() and 0xFF)
+                val payload = ppp.copyOfRange(2, ppp.size)
 
                 when (proto) {
                     0x0021 -> {
-                        // IPv4 payload -> deliver to Android TUN interface
-                        val ipLen = frame.size - dataOffset
-                        if (ipLen > 0) {
-                            tunOut.write(frame, dataOffset, ipLen)
+                        if (payload.isNotEmpty()) {
+                            tunOut.write(payload)
                         }
                     }
-                    0xC021, 0x8021 -> {
-                        // LCP / IPCP Configure-Request -> reply Configure-Ack; Echo-Request -> Echo-Reply
-                        if (frame.size > dataOffset) {
-                            val code = frame[dataOffset].toInt() and 0xFF
-                            if (code == 0x01 || code == 0x09) {
-                                val reply = frame.copyOf()
-                                reply[dataOffset] = if (code == 0x01) 0x02 else 0x0A
-                                synchronized(tlsOut) {
-                                    writeFortiPppFrame(tlsOut, reply)
-                                }
+                    0xC021 -> {
+                        if (payload.isNotEmpty() && (payload[0].toInt() and 0xFF) == 0x09) {
+                            val reply = payload.copyOf()
+                            reply[0] = 0x0A
+                            synchronized(tlsOut) {
+                                sendPppPacket(tlsOut, 0xC021, reply)
                             }
                         }
                     }
@@ -445,19 +630,90 @@ class SslVpnTunnelService : VpnService() {
         }
     }
 
-    private fun writeFortiPppFrame(out: OutputStream, pppPayload: ByteArray) {
-        val totalLen = pppPayload.size + 6
+    /**
+     * Wraps a PPP protocol + payload inside RFC 1662 async HDLC (0x7E + FF 03 + proto + data + FCS16 + 0x7E
+     * with 0x7D byte-stuffing) and then prefixes the 6-byte Fortinet 0x50 0x50 tunnel header.
+     */
+    private fun sendPppPacket(out: OutputStream, protocol: Int, payload: ByteArray) {
+        val raw = ByteArray(4 + payload.size)
+        raw[0] = 0xFF.toByte()
+        raw[1] = 0x03
+        raw[2] = ((protocol ushr 8) and 0xFF).toByte()
+        raw[3] = (protocol and 0xFF).toByte()
+        System.arraycopy(payload, 0, raw, 4, payload.size)
+
+        val fcs = computeFcs16(raw, 0, raw.size)
+        val hdlc = ByteArrayOutputStream(raw.size + 16)
+        hdlc.write(0x7E)
+        fun writeEscaped(b: Int) {
+            val v = b and 0xFF
+            if (v == 0x7E || v == 0x7D || v < 0x20) {
+                hdlc.write(0x7D)
+                hdlc.write(v xor 0x20)
+            } else {
+                hdlc.write(v)
+            }
+        }
+        for (b in raw) writeEscaped(b.toInt())
+        writeEscaped(fcs and 0xFF)
+        writeEscaped((fcs ushr 8) and 0xFF)
+        hdlc.write(0x7E)
+
+        val encoded = hdlc.toByteArray()
+        val totalLen = encoded.size + 6
         val header = byteArrayOf(
             ((totalLen ushr 8) and 0xFF).toByte(),
             (totalLen and 0xFF).toByte(),
             0x50,
             0x50,
-            ((pppPayload.size ushr 8) and 0xFF).toByte(),
-            (pppPayload.size and 0xFF).toByte()
+            ((encoded.size ushr 8) and 0xFF).toByte(),
+            (encoded.size and 0xFF).toByte()
         )
         out.write(header)
-        out.write(pppPayload)
+        out.write(encoded)
         out.flush()
+    }
+
+    /**
+     * Reads one 6-byte Fortinet 0x5050 frame and unwraps RFC 1662 HDLC (if present) + strips FF 03 + FCS16.
+     * Returns [proto_hi, proto_lo, ...payload].
+     */
+    private fun readFortiPppFrame(input: InputStream): ByteArray? {
+        val hdr = ByteArray(6)
+        if (!readExact(input, hdr, 6)) return null
+        val payloadLen = ((hdr[4].toInt() and 0xFF) shl 8) or (hdr[5].toInt() and 0xFF)
+        if (payloadLen <= 0 || payloadLen > 8192) return null
+        val raw = ByteArray(payloadLen)
+        if (!readExact(input, raw, payloadLen)) return null
+
+        // Check if HDLC-delimited (starts with 0x7E)
+        val unstuffed = if (raw[0] == 0x7E.toByte()) {
+            val baos = ByteArrayOutputStream(raw.size)
+            var escape = false
+            for (i in 1 until raw.size) {
+                val b = raw[i].toInt() and 0xFF
+                if (b == 0x7E) break
+                if (escape) {
+                    baos.write(b xor 0x20)
+                    escape = false
+                } else if (b == 0x7D) {
+                    escape = true
+                } else {
+                    baos.write(b)
+                }
+            }
+            val decoded = baos.toByteArray()
+            if (decoded.size >= 4) decoded.copyOfRange(0, decoded.size - 2) else decoded
+        } else {
+            raw
+        }
+
+        // Strip optional PPP Address/Control (0xFF 0x03)
+        return if (unstuffed.size >= 4 && unstuffed[0] == 0xFF.toByte() && unstuffed[1] == 0x03.toByte()) {
+            unstuffed.copyOfRange(2, unstuffed.size)
+        } else {
+            unstuffed
+        }
     }
 
     private fun readExact(input: InputStream, buffer: ByteArray, length: Int): Boolean {
@@ -522,7 +778,7 @@ class SslVpnTunnelService : VpnService() {
     private fun createSslSocketFactory(
         trustedCertSha256: String,
         ignoreInvalidCert: Boolean
-    ): javax.net.ssl.SSLSocketFactory {
+    ): SSLSocketFactory {
         val normalizedPin = trustedCertSha256.replace(":", "").lowercase().trim()
         if (normalizedPin.isEmpty() && !ignoreInvalidCert) {
             return SSLContext.getDefault().socketFactory
@@ -535,7 +791,7 @@ class SslVpnTunnelService : VpnService() {
                     val digest = MessageDigest.getInstance("SHA-256").digest(chain[0].encoded)
                     val hex = digest.joinToString("") { "%02x".format(it) }
                     if (hex != normalizedPin) {
-                        throw java.security.cert.CertificateException("Sunucu sertifika parmak izi uyuşmuyor.")
+                        throw java.security.cert.CertificateException("Sunucu sertifika SHA-256 parmak izi uyuşmuyor.")
                     }
                 }
             }

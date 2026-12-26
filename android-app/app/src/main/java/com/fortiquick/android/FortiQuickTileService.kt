@@ -10,17 +10,21 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 
 /**
- * Native Android Quick Settings Tile that toggles our standalone SslVpnTunnelService directly.
- * Zero dependency on FortiClient.
+ * Native Android Quick Settings Tile supporting both:
+ * 1. Built-in SslVpnTunnelService (standalone HDLC/PPP-over-TLS VpnService)
+ * 2. OpenConnect (F-Droid net.openconnect_vpn.android) with Trusted Wi-Fi Bypass
  */
 class FortiQuickTileService : TileService() {
 
     companion object {
+        const val PREF_ENGINE = "vpn_engine_mode"
+        const val ENGINE_BUILTIN = "builtin"
+        const val ENGINE_OPENCONNECT = "openconnect"
+
         fun requestTileSync(ctx: Context) {
             try {
                 requestListeningState(ctx, ComponentName(ctx, FortiQuickTileService::class.java))
             } catch (_: Exception) {
-                // Ignore if tile not pinned
             }
         }
     }
@@ -34,16 +38,7 @@ class FortiQuickTileService : TileService() {
         super.onClick()
         val profile = VpnConfigStore.loadActiveProfile(this)
         if (profile == null || profile.host.isBlank()) {
-            openMainApp()
-            return
-        }
-
-        // Disconnect if currently active or connecting
-        if (SslVpnTunnelService.currentState == "CONNECTED" || SslVpnTunnelService.currentState == "CONNECTING") {
-            val stopIntent = Intent(this, SslVpnTunnelService::class.java)
-                .setAction(SslVpnTunnelService.ACTION_DISCONNECT)
-            startService(stopIntent)
-            refreshTile()
+            openIntentAndCollapse(Intent(this, MainActivity::class.java))
             return
         }
 
@@ -60,11 +55,35 @@ class FortiQuickTileService : TileService() {
             return
         }
 
-        // Ensure Android VPN permission and saved password exist; otherwise open app to confirm once
+        val engine = getSharedPreferences("fortiquick_standalone_prefs", Context.MODE_PRIVATE)
+            .getString(PREF_ENGINE, ENGINE_BUILTIN) ?: ENGINE_BUILTIN
+
+        if (engine == ENGINE_OPENCONNECT) {
+            val ocIntent = packageManager.getLaunchIntentForPackage("net.openconnect_vpn.android")
+                ?: packageManager.getLaunchIntentForPackage("app.openconnect")
+            if (ocIntent != null) {
+                qsTile?.apply {
+                    state = if (state == Tile.STATE_ACTIVE) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
+                    updateTile()
+                }
+                openIntentAndCollapse(ocIntent)
+                return
+            }
+        }
+
+        // Built-in standalone VpnService toggle
+        if (SslVpnTunnelService.currentState == "CONNECTED" || SslVpnTunnelService.currentState == "CONNECTING") {
+            val stopIntent = Intent(this, SslVpnTunnelService::class.java)
+                .setAction(SslVpnTunnelService.ACTION_DISCONNECT)
+            startService(stopIntent)
+            refreshTile()
+            return
+        }
+
         val needsConsent = VpnService.prepare(this) != null
         val hasPassword = VpnConfigStore.hasSavedPassword(this, profile.id)
         if (needsConsent || !hasPassword) {
-            openMainApp()
+            openIntentAndCollapse(Intent(this, MainActivity::class.java))
             return
         }
 
@@ -118,21 +137,19 @@ class FortiQuickTileService : TileService() {
         }
     }
 
-    private fun openMainApp() {
-        val intent = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
+    private fun openIntentAndCollapse(target: Intent) {
+        target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val pi = PendingIntent.getActivity(
                 this,
                 2001,
-                intent,
+                target,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             startActivityAndCollapse(pi)
         } else {
             @Suppress("DEPRECATION")
-            startActivityAndCollapse(intent)
+            startActivityAndCollapse(target)
         }
     }
 }

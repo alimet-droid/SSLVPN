@@ -23,7 +23,11 @@ export interface NativeTunnelStatus {
   detail: string;
   ip: string;
   hasSavedPassword: boolean;
+  openConnectInstalled: boolean;
+  logs: string[];
 }
+
+export type VpnEngineMode = 'builtin' | 'openconnect';
 
 interface QuickControlDeckProps {
   profiles: VpnProfile[];
@@ -36,6 +40,9 @@ interface QuickControlDeckProps {
   onChangeSessionPassword: (val: string) => void;
   rememberOnDevice: boolean;
   onChangeRememberOnDevice: (val: boolean) => void;
+  engineMode: VpnEngineMode;
+  onChangeEngineMode: (mode: VpnEngineMode) => void;
+  onLaunchOpenConnect: () => void;
   nativeStatus: NativeTunnelStatus;
   probingId: string | null;
   lastProbe: ProbeResult | null;
@@ -70,6 +77,9 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
   onChangeSessionPassword,
   rememberOnDevice,
   onChangeRememberOnDevice,
+  engineMode,
+  onChangeEngineMode,
+  onLaunchOpenConnect,
   nativeStatus,
   probingId,
   lastProbe,
@@ -220,57 +230,123 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
           </div>
         </div>
 
-        {/* Username & Local-Only Password Entry */}
+        {/* Engine Switcher: Built-in HDLC/PPP VpnService vs OpenConnect (F-Droid) */}
         <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-slate-700 dark:text-slate-300 inline-flex items-center gap-1.5">
-              <KeyRound className="w-3.5 h-3.5 text-slate-400" />
-              Kullanıcı: <strong className="font-mono">{activeProfile.username || 'Tanımsız'}</strong>
-            </span>
-            {nativeStatus.isNativeApp && nativeStatus.hasSavedPassword && (
-              <span className="text-emerald-700 dark:text-emerald-400 font-medium">
-                Cihazda şifreli kayıtlı
-              </span>
-            )}
+          <div>
+            <p className="text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
+              Android Bağlantı Motoru
+            </p>
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-900">
+              <button
+                type="button"
+                onClick={() => onChangeEngineMode('builtin')}
+                className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                  engineMode === 'builtin'
+                    ? 'bg-white dark:bg-[#1F2937] text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                Yerleşik SSL VPN
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeEngineMode('openconnect')}
+                className={`min-h-[38px] px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                  engineMode === 'openconnect'
+                    ? 'bg-white dark:bg-[#1F2937] text-slate-900 dark:text-slate-100 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                OpenConnect (F-Droid)
+              </button>
+            </div>
           </div>
 
-          <div className="relative">
-            <label htmlFor="vpn-session-password" className="sr-only">
-              SSL VPN Parolası
-            </label>
-            <input
-              id="vpn-session-password"
-              type={showPassword ? 'text' : 'password'}
-              autoComplete="current-password"
-              value={sessionPassword}
-              onChange={(e) => onChangeSessionPassword(e.target.value)}
-              placeholder={
-                nativeStatus.isNativeApp && nativeStatus.hasSavedPassword
-                  ? 'Cihazda şifreli parola kayıtlı (değiştirmek için yazın)'
-                  : 'İş yeri VPN parolanız (buluta gönderilmez)'
-              }
-              className="w-full min-h-[44px] pl-3.5 pr-11 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-slate-200"
-            />
-            <button
-              type="button"
-              onClick={() => setShowPassword((prev) => !prev)}
-              aria-label={showPassword ? 'Parolayı gizle' : 'Parolayı göster'}
-              className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[38px] min-w-[38px] flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-            >
-              {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-            </button>
-          </div>
+          {engineMode === 'openconnect' ? (
+            <div className="rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 p-3.5 text-xs space-y-2.5">
+              <p className="text-slate-600 dark:text-slate-400 leading-relaxed">
+                Açık kaynak <strong className="text-slate-900 dark:text-slate-100">OpenConnect</strong> motoru (<span className="font-mono">net.openconnect_vpn.android</span>) kullanılır; Quick Settings karesi güvenilen Wi-Fi ağlarında bağlantıyı otomatik pas geçer.
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onLaunchOpenConnect}
+                  className="min-h-[40px] px-3.5 py-2 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-medium hover:opacity-90"
+                >
+                  OpenConnect&apos;i Aç
+                </button>
+                <a
+                  href="https://f-droid.org/packages/net.openconnect_vpn.android/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-medium inline-flex items-center gap-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  F-Droid Sayfası
+                </a>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-slate-700 dark:text-slate-300 inline-flex items-center gap-1.5">
+                  <KeyRound className="w-3.5 h-3.5 text-slate-400" />
+                  Kullanıcı: <strong className="font-mono">{activeProfile.username || 'Tanımsız'}</strong>
+                </span>
+                {nativeStatus.isNativeApp && nativeStatus.hasSavedPassword && (
+                  <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                    Cihazda şifreli kayıtlı
+                  </span>
+                )}
+              </div>
 
-          {nativeStatus.isNativeApp && (
-            <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={rememberOnDevice}
-                onChange={(e) => onChangeRememberOnDevice(e.target.checked)}
-                className="w-4 h-4 accent-[#D92D20] rounded"
-              />
-              <span>Quick Settings ile tek dokunuş için parolayı bu cihazda şifreli sakla</span>
-            </label>
+              <div className="relative">
+                <label htmlFor="vpn-session-password" className="sr-only">
+                  SSL VPN Parolası
+                </label>
+                <input
+                  id="vpn-session-password"
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
+                  value={sessionPassword}
+                  onChange={(e) => onChangeSessionPassword(e.target.value)}
+                  placeholder={
+                    nativeStatus.isNativeApp && nativeStatus.hasSavedPassword
+                      ? 'Cihazda şifreli parola kayıtlı (değiştirmek için yazın)'
+                      : 'İş yeri VPN parolanız (buluta gönderilmez)'
+                  }
+                  className="w-full min-h-[44px] pl-3.5 pr-11 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-slate-200"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Parolayı gizle' : 'Parolayı göster'}
+                  className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[38px] min-w-[38px] flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+
+              {nativeStatus.isNativeApp && (
+                <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={rememberOnDevice}
+                    onChange={(e) => onChangeRememberOnDevice(e.target.checked)}
+                    className="w-4 h-4 accent-[#D92D20] rounded"
+                  />
+                  <span>Quick Settings ile tek dokunuş için parolayı bu cihazda şifreli sakla</span>
+                </label>
+              )}
+
+              {nativeStatus.isNativeApp && nativeStatus.logs.length > 0 && (
+                <div className="rounded-xl bg-[#0B1120] text-slate-200 p-3 text-[11px] font-mono space-y-1 max-h-36 overflow-y-auto">
+                  {nativeStatus.logs.map((line, idx) => (
+                    <div key={`${idx}-${line.slice(0, 12)}`}>{line}</div>
+                  ))}
+                </div>
+              )}
+            </>
           )}
         </div>
 

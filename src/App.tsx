@@ -36,7 +36,7 @@ import {
 } from './types/vpn';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
-import { QuickControlDeck, type NativeTunnelStatus } from './components/QuickControlDeck';
+import { QuickControlDeck, type NativeTunnelStatus, type VpnEngineMode } from './components/QuickControlDeck';
 import { ProfileManager } from './components/ProfileManager';
 import { AndroidBridgeView } from './components/AndroidBridgeView';
 import { ConnectionHistoryView } from './components/ConnectionHistoryView';
@@ -45,6 +45,9 @@ type TabKey = 'shortcuts' | 'profiles' | 'android' | 'history';
 
 interface NativeAndroidBridge {
   isNativeApp?: () => boolean;
+  isOpenConnectInstalled?: () => boolean;
+  setEngineMode?: (mode: string) => void;
+  launchOpenConnect?: () => void;
   syncActiveProfile?: (profileJson: string) => void;
   saveEncryptedPassword?: (profileId: string, password: string) => void;
   hasEncryptedPassword?: (profileId: string) => boolean;
@@ -108,12 +111,22 @@ function AppContent() {
   // Ephemeral in-memory password (never synced to cloud or localStorage; optionally encrypted in Android Keystore)
   const [sessionPassword, setSessionPassword] = useState('');
   const [rememberOnDevice, setRememberOnDevice] = useState(true);
+  const [engineMode, setEngineMode] = useState<VpnEngineMode>(() => {
+    try {
+      const saved = localStorage.getItem('fortiquick_engine_mode_v1');
+      return saved === 'openconnect' ? 'openconnect' : 'builtin';
+    } catch {
+      return 'builtin';
+    }
+  });
   const [nativeStatus, setNativeStatus] = useState<NativeTunnelStatus>(() => ({
     isNativeApp: Boolean(getNativeBridge()),
     state: 'DISCONNECTED',
     detail: 'Kapalı',
     ip: '',
     hasSavedPassword: false,
+    openConnectInstalled: Boolean(getNativeBridge()?.isOpenConnectInstalled?.()),
+    logs: [],
   }));
 
   const [probingId, setProbingId] = useState<string | null>(null);
@@ -255,6 +268,8 @@ function AppContent() {
           state?: NativeTunnelStatus['state'];
           detail?: string;
           ip?: string;
+          openConnectInstalled?: boolean;
+          logs?: string[];
         };
         setNativeStatus((prev) => ({
           ...prev,
@@ -265,6 +280,8 @@ function AppContent() {
           hasSavedPassword: activeProfile
             ? Boolean(bridge.hasEncryptedPassword?.(activeProfile.id))
             : false,
+          openConnectInstalled: Boolean(parsed.openConnectInstalled),
+          logs: Array.isArray(parsed.logs) ? parsed.logs.map(String) : [],
         }));
       } catch {
         // Ignore parse error
@@ -365,6 +382,17 @@ function AppContent() {
       }
 
       // Starting connection
+      if (engineMode === 'openconnect') {
+        if (bridge) {
+          bridge.launchOpenConnect?.();
+          await appendLog(profile, 'launched_android', 0, profile.lastLatencyMs || 0);
+          showToast('OpenConnect (F-Droid) başlatıldı.');
+        } else {
+          showToast('OpenConnect motoru Android APK üzerinde net.openconnect_vpn.android uygulamasını açar.');
+        }
+        return;
+      }
+
       if (bridge) {
         const hasStoredPass = Boolean(bridge.hasEncryptedPassword?.(profile.id));
         if (!sessionPassword && !hasStoredPass) {
@@ -764,6 +792,24 @@ function AppContent() {
             onChangeSessionPassword={setSessionPassword}
             rememberOnDevice={rememberOnDevice}
             onChangeRememberOnDevice={setRememberOnDevice}
+            engineMode={engineMode}
+            onChangeEngineMode={(mode) => {
+              setEngineMode(mode);
+              try {
+                localStorage.setItem('fortiquick_engine_mode_v1', mode);
+              } catch {
+                // Ignore
+              }
+              getNativeBridge()?.setEngineMode?.(mode);
+            }}
+            onLaunchOpenConnect={() => {
+              const bridge = getNativeBridge();
+              if (bridge?.launchOpenConnect) {
+                bridge.launchOpenConnect();
+              } else {
+                showToast('Android cihazınızda OpenConnect (F-Droid) uygulamasını kurup bağlanabilirsiniz.');
+              }
+            }}
             nativeStatus={nativeStatus}
             probingId={probingId}
             lastProbe={lastProbe}

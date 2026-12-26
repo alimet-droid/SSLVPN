@@ -39,7 +39,7 @@ const EMPTY_DRAFT: VpnProfileDraft = {
   splitTunnel: true,
   alwaysOn: false,
   autoReconnect: true,
-  ignoreInvalidCert: false,
+  ignoreInvalidCert: true,
   pinnedShortcut: true,
   quickTileEnabled: false,
   quickTileLabel: '',

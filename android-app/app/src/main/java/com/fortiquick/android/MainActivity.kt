@@ -2,6 +2,7 @@ package com.fortiquick.android
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -17,6 +18,7 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import org.json.JSONArray
 import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
@@ -125,9 +127,55 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun findOpenConnectPackage(): String? {
+        val candidates = listOf("net.openconnect_vpn.android", "app.openconnect")
+        for (pkg in candidates) {
+            if (packageManager.getLaunchIntentForPackage(pkg) != null) {
+                return pkg
+            }
+        }
+        return null
+    }
+
     inner class NativeVpnBridge {
         @JavascriptInterface
         fun isNativeApp(): Boolean = true
+
+        @JavascriptInterface
+        fun isOpenConnectInstalled(): Boolean = findOpenConnectPackage() != null
+
+        @JavascriptInterface
+        fun setEngineMode(mode: String) {
+            val safeMode = if (mode == FortiQuickTileService.ENGINE_OPENCONNECT) {
+                FortiQuickTileService.ENGINE_OPENCONNECT
+            } else {
+                FortiQuickTileService.ENGINE_BUILTIN
+            }
+            getSharedPreferences("fortiquick_standalone_prefs", Context.MODE_PRIVATE)
+                .edit()
+                .putString(FortiQuickTileService.PREF_ENGINE, safeMode)
+                .apply()
+            FortiQuickTileService.requestTileSync(applicationContext)
+        }
+
+        @JavascriptInterface
+        fun launchOpenConnect() {
+            runOnUiThread {
+                val pkg = findOpenConnectPackage()
+                val intent = if (pkg != null) {
+                    packageManager.getLaunchIntentForPackage(pkg)
+                } else {
+                    Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse("https://f-droid.org/packages/net.openconnect_vpn.android/")
+                    )
+                }
+                if (intent != null) {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    startActivity(intent)
+                }
+            }
+        }
 
         @JavascriptInterface
         fun syncActiveProfile(profileJson: String) {
@@ -161,7 +209,7 @@ class MainActivity : AppCompatActivity() {
                         username = obj.optString("username"),
                         trustedCert = obj.optString("trustedCert"),
                         splitTunnel = obj.optBoolean("splitTunnel", true),
-                        ignoreInvalidCert = obj.optBoolean("ignoreInvalidCert", false),
+                        ignoreInvalidCert = obj.optBoolean("ignoreInvalidCert", true),
                         quickTileLabel = obj.optString("quickTileLabel", "SSL VPN"),
                         perAppMode = obj.optString("perAppMode", "off"),
                         autoTriggerApps = apps,
@@ -170,7 +218,6 @@ class MainActivity : AppCompatActivity() {
                 )
                 FortiQuickTileService.requestTileSync(applicationContext)
             } catch (_: Exception) {
-                // Ignore malformed payload
             }
         }
 
@@ -207,6 +254,8 @@ class MainActivity : AppCompatActivity() {
                 put("detail", SslVpnTunnelService.statusDetail)
                 put("ip", SslVpnTunnelService.assignedTunnelIp)
                 put("profileId", SslVpnTunnelService.activeProfileId)
+                put("openConnectInstalled", findOpenConnectPackage() != null)
+                put("logs", JSONArray(SslVpnTunnelService.diagnosticLogs.toList()))
             }.toString()
         }
     }
