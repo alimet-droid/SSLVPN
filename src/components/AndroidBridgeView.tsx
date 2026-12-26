@@ -16,8 +16,7 @@ import { PRESET_ANDROID_APPS } from '../types/vpn';
 import {
   buildQuickToggleDeepLink,
   downloadTextFile,
-  generateAndroidTileKotlin,
-  generateFortiClientXml,
+  generateAndroidVpnSummaryKotlin,
   generateMacroDroidConfig,
   generateOpenFortiVpnConf,
   generateTermuxWidgetScript,
@@ -28,23 +27,25 @@ interface AndroidBridgeViewProps {
   activeProfile: VpnProfile | null;
   connectedProfileId: string | null;
   currentWifiSsid: string;
+  isNativeApp: boolean;
   onSelectProfile: (profileId: string) => void;
   onToggleVpn: (profile: VpnProfile) => void;
   onEditProfile: (profile: VpnProfile) => void;
 }
 
-type ExportFormat = 'macrodroid' | 'forticlient' | 'termux' | 'kotlin';
+type ExportFormat = 'openfortivpn' | 'termux' | 'macrodroid' | 'kotlin';
 
 export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
   profiles,
   activeProfile,
   connectedProfileId,
   currentWifiSsid,
+  isNativeApp,
   onSelectProfile,
   onToggleVpn,
   onEditProfile,
 }) => {
-  const [exportTab, setExportTab] = useState<ExportFormat>('macrodroid');
+  const [exportTab, setExportTab] = useState<ExportFormat>('openfortivpn');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [simAppPkg, setSimAppPkg] = useState<string>('');
   const [simNetwork, setSimNetwork] = useState<string>(currentWifiSsid || '');
@@ -70,7 +71,7 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
   if (!profile) {
     return (
       <div className="rounded-3xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-8 text-center text-sm text-slate-500">
-        Android köprüsünü yapılandırmak için önce bir SSL VPN profili ekleyin.
+        Android telefon ve tablet ayarlarını yapılandırmak için önce bir SSL VPN profili ekleyin.
       </div>
     );
   }
@@ -88,16 +89,16 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
         status: 'bypass',
         title: `VPN Pas Geçilir (${trimmedSimNet})`,
         detail:
-          'Cihaz güvenilen ağ listesinde olduğu için uygulama açılsa dahi SSL VPN bağlantısı başlatılmaz.',
+          'Cihaz güvenilen ağ listesinde olduğu için uygulama açılsa dahi bağımsız SSL VPN tüneli başlatılmaz.',
       }
     : simAppMatches
       ? {
           status: 'connect',
-          title: 'SSL VPN Otomatik Açılır',
+          title: 'Bağımsız SSL VPN Otomatik Açılır',
           detail:
             profile.perAppMode === 'auto_connect'
-              ? `Seçili uygulama açıldığı anda ${profile.name} (${profile.host}:${profile.port}) tüneli devreye girer.`
-              : `Yalnızca bu uygulamanın trafiği ${profile.name} SSL VPN tünelinden yönlendirilir.`,
+              ? `Seçili uygulama açıldığında FortiQuick yerleşik Android VpnService ile ${profile.host}:${profile.port} tünelini başlatır.`
+              : `Android VpnService yalnızca bu uygulamanın trafiğini ${profile.name} tünelinden yönlendirir.`,
         }
       : {
           status: 'idle',
@@ -112,29 +113,29 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
       .replace(/^-|-$/g, '') || 'fortiquick';
 
   const exportContentMap: Record<ExportFormat, { filename: string; mime: string; content: string; note: string }> = {
-    macrodroid: {
-      filename: `fortiquick-${slug}-macrodroid.json`,
-      mime: 'application/json;charset=utf-8',
-      content: generateMacroDroidConfig(profile),
-      note: 'Android Quick Settings Karesi + Seçili Uygulamalarla Otomatik Açılma + Güvenilen Wi-Fi Pas Geçme kurallarını tek dosyada içerir.',
-    },
-    forticlient: {
-      filename: `forticlient-${slug}.xml`,
-      mime: 'application/xml;charset=utf-8',
-      content: generateFortiClientXml(profile),
-      note: 'Resmi Fortinet FortiClient yapılandırma içe aktarma (Backup/Restore XML) formatı.',
+    openfortivpn: {
+      filename: `${slug}.conf`,
+      mime: 'text/plain;charset=utf-8',
+      content: generateOpenFortiVpnConf(profile),
+      note: 'FortiClient gerektirmeyen açık kaynaklı openfortivpn yapılandırma dosyası (kullanıcı adı + parola ile bağlanır).',
     },
     termux: {
       filename: `fortiquick-${slug}.sh`,
       mime: 'text/x-shellscript;charset=utf-8',
-      content: `${generateTermuxWidgetScript(profile)}\n# --- openfortivpn.conf ---\n${generateOpenFortiVpnConf(profile)}`,
-      note: 'Android Ana Ekran Termux:Widget kısayolu ve openfortivpn yapılandırması. Bağlanmadan önce Wi-Fi SSID pas geçme kontrolü yapar.',
+      content: generateTermuxWidgetScript(profile),
+      note: 'Android telefon/tablet ana ekranında Termux:Widget ile tek dokunuşla aç/kapa ve güvenilen Wi-Fi pas geçme betiği.',
+    },
+    macrodroid: {
+      filename: `fortiquick-${slug}-android.json`,
+      mime: 'application/json;charset=utf-8',
+      content: generateMacroDroidConfig(profile),
+      note: 'Bağımsız FortiQuick Android servisi (com.fortiquick.android) için uygulama tetikleyici ve Wi-Fi pas geçme otomasyon şablonu.',
     },
     kotlin: {
-      filename: 'FortiQuickTileService.kt',
+      filename: `FortiQuickProfileConfig.kt`,
       mime: 'text/plain;charset=utf-8',
-      content: generateAndroidTileKotlin(profile),
-      note: 'Android Bildirim Paneli (TileService) + Güvenilen Wi-Fi Pas Geçme + Uygulama Tetikleyici için hazır native Kotlin servis kodu.',
+      content: generateAndroidVpnSummaryKotlin(profile),
+      note: 'GitHub Actions ile derlenen yerleşik Android VpnService + Quick Settings Tile APK yapılandırma özeti.',
     },
   };
 
@@ -146,10 +147,10 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-            Android Quick Settings &amp; Otomasyon Köprüsü
+            Android Telefon &amp; Tablet APK Köprüsü
           </h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Hızlı Ayarlar Karesi ikonu, seçili uygulamalarla otomatik VPN başlatma ve güvenilen ağlarda pas geçme kuralları.
+            FortiClient kurulumu gerektirmeyen yerleşik Android VpnService, Hızlı Ayarlar Karesi ve güvenilen ağ pas geçme kontrolü.
           </p>
         </div>
 
@@ -174,14 +175,29 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
         )}
       </div>
 
+      {/* Standalone APK Mode Info */}
+      <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+        <div className="flex items-center gap-2.5 text-slate-700 dark:text-slate-300">
+          <Smartphone className="w-4 h-4 text-[#D92D20] shrink-0" />
+          <span>
+            {isNativeApp
+              ? 'Bağımsız Android APK içinde çalışıyor — yerleşik VpnService, Android Keystore parola şifrelemesi ve Quick Settings Karesi aktif.'
+              : 'Tarayıcı önizlemesindesiniz. Telefon ve tabletinizde FortiClient olmadan doğrudan tünel açmak için GitHub üzerinden oluşturulan FortiQuick APK paketini kurun.'}
+          </span>
+        </div>
+        <span className="font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+          com.fortiquick.android
+        </span>
+      </div>
+
       {/* Top Row: Quick Settings Tile Preview + Live Rule Simulator */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-stretch">
         {/* Android Quick Settings Notification Shade Simulator */}
-        <section className="lg:col-span-5 rounded-3xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6 flex flex-col justify-between">
+        <section className="md:col-span-5 rounded-3xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6 flex flex-col justify-between">
           <div>
             <div className="flex items-center justify-between gap-3">
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Android Hızlı Ayarlar Karesi
+                Yerleşik Quick Settings Karesi
               </h2>
               <button
                 type="button"
@@ -192,7 +208,7 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
               </button>
             </div>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              Bildirim panelini aşağı çektiğinizde görünen FortiQuick karesine dokunarak testi deneyin.
+              Bildirim panelindeki FortiQuick karesi doğrudan yerleşik SSL VPN servisini açıp kapatır.
             </p>
 
             {/* Simulated Android Quick Settings Grid */}
@@ -203,7 +219,6 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
-                {/* Interactive FortiQuick Tile */}
                 <button
                   type="button"
                   onClick={() => onToggleVpn(profile)}
@@ -236,7 +251,6 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
                   </div>
                 </button>
 
-                {/* Context Tile: Wi-Fi */}
                 <div className="min-h-[68px] px-3.5 py-3 rounded-2xl bg-slate-800/70 text-slate-300 flex items-center gap-3">
                   <div className="w-9 h-9 rounded-full bg-slate-700/80 flex items-center justify-center shrink-0">
                     <Wifi className="w-4 h-4" />
@@ -252,7 +266,6 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
             </div>
           </div>
 
-          {/* Direct Home Screen Shortcut URL */}
           <div className="mt-5 pt-4 border-t border-slate-100 dark:border-slate-800">
             <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
               Tek Dokunuş Profil Kısayol Bağlantısı (Deep Link)
@@ -274,13 +287,13 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
         </section>
 
         {/* Live Per-App & Trusted Network Rule Simulator */}
-        <section className="lg:col-span-7 rounded-3xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6 flex flex-col justify-between">
+        <section className="md:col-span-7 rounded-3xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6 flex flex-col justify-between">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
               Uygulama &amp; Ağ Pas Geçme Kural Testi
             </h2>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Hangi uygulama hangi Wi-Fi ağında açıldığında VPN&apos;in devreye gireceğini veya pas geçileceğini doğrulayın.
+              Hangi uygulama hangi Wi-Fi ağında açıldığında tünelin devreye gireceğini veya pas geçileceğini test edin.
             </p>
 
             <div className="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -321,7 +334,7 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
                 >
                   <option value="">Mobil Veri (4.5G / 5G)</option>
                   <option value="Ev-WiFi-Fiber">Ev-WiFi-Fiber (Harici Ağ)</option>
-                  <option value="Kafe-Public-WiFi">Kafe-Public-WiFi (Güvensiz Ağ)</option>
+                  <option value="Kafe-Public-WiFi">Kafe-Public-WiFi (Harici Ağ)</option>
                   {profile.bypassNetworks.map((ssid) => (
                     <option key={ssid} value={ssid}>
                       {ssid} (Güvenilen / Pas Geç)
@@ -331,7 +344,6 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
               </div>
             </div>
 
-            {/* Rule Evaluation Result */}
             <div
               className={`mt-5 rounded-2xl border p-4 ${
                 simDecision.status === 'bypass'
@@ -380,17 +392,17 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
         </section>
       </div>
 
-      {/* Exportable Android Integration Packages */}
+      {/* Exportable Independent Open-Protocol Configurations */}
       <section className="rounded-3xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-center gap-2.5">
             <Smartphone className="w-5 h-5 text-[#D92D20] shrink-0" />
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Android Kurulum &amp; Dışa Aktarma Paketleri
+                Bağımsız Açık Protokol Dışa Aktarma
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Tarayıcı güvenlik sınırları nedeniyle sistem düzeyi Hızlı Ayarlar Karesi ve arka plan uygulama algılama için hazır yapılandırmayı Android&apos;e aktarın.
+                FortiClient olmadan openfortivpn, Termux:Widget, MacroDroid veya yerleşik Android APK ile kullanılacak yapılandırmalar.
               </p>
             </div>
           </div>
@@ -417,13 +429,12 @@ export const AndroidBridgeView: React.FC<AndroidBridgeViewProps> = ({
           </div>
         </div>
 
-        {/* Interactive Format Tabs */}
         <div className="mt-5 flex flex-wrap gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 w-fit">
           {[
-            { id: 'macrodroid', label: 'MacroDroid / Tasker' },
-            { id: 'forticlient', label: 'FortiClient XML' },
-            { id: 'termux', label: 'Termux:Widget + openfortivpn' },
-            { id: 'kotlin', label: 'Quick Tile (Kotlin)' },
+            { id: 'openfortivpn', label: 'openfortivpn (.conf)' },
+            { id: 'termux', label: 'Termux:Widget (.sh)' },
+            { id: 'macrodroid', label: 'Android Otomasyon (JSON)' },
+            { id: 'kotlin', label: 'Android VpnService (Kotlin)' },
           ].map((item) => (
             <button
               key={item.id}

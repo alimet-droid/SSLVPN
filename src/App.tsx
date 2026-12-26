@@ -36,12 +36,28 @@ import {
 } from './types/vpn';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
-import { QuickControlDeck } from './components/QuickControlDeck';
+import { QuickControlDeck, type NativeTunnelStatus } from './components/QuickControlDeck';
 import { ProfileManager } from './components/ProfileManager';
 import { AndroidBridgeView } from './components/AndroidBridgeView';
 import { ConnectionHistoryView } from './components/ConnectionHistoryView';
 
 type TabKey = 'shortcuts' | 'profiles' | 'android' | 'history';
+
+interface NativeAndroidBridge {
+  isNativeApp?: () => boolean;
+  syncActiveProfile?: (profileJson: string) => void;
+  saveEncryptedPassword?: (profileId: string, password: string) => void;
+  hasEncryptedPassword?: (profileId: string) => boolean;
+  connectVpn?: (ephemeralPassword: string) => void;
+  disconnectVpn?: () => void;
+  getTunnelStatusJson?: () => string;
+}
+
+function getNativeBridge(): NativeAndroidBridge | null {
+  if (typeof window === 'undefined') return null;
+  const bridge = (window as unknown as { FortiQuickAndroid?: NativeAndroidBridge }).FortiQuickAndroid;
+  return bridge?.isNativeApp?.() ? bridge : null;
+}
 
 const LOCAL_PROFILES_KEY = 'fortiquick_local_profiles_v1';
 const LOCAL_LOGS_KEY = 'fortiquick_local_logs_v1';
@@ -89,6 +105,17 @@ function AppContent() {
   const [elapsedSec, setElapsedSec] = useState(0);
   const [currentWifiSsid, setCurrentWifiSsid] = useState('');
 
+  // Ephemeral in-memory password (never synced to cloud or localStorage; optionally encrypted in Android Keystore)
+  const [sessionPassword, setSessionPassword] = useState('');
+  const [rememberOnDevice, setRememberOnDevice] = useState(true);
+  const [nativeStatus, setNativeStatus] = useState<NativeTunnelStatus>(() => ({
+    isNativeApp: Boolean(getNativeBridge()),
+    state: 'DISCONNECTED',
+    detail: 'Kapalı',
+    ip: '',
+    hasSavedPassword: false,
+  }));
+
   const [probingId, setProbingId] = useState<string | null>(null);
   const [lastProbe, setLastProbe] = useState<ProbeResult | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -112,7 +139,6 @@ function AppContent() {
     }, 3200);
   }, []);
 
-  // Theme sync
   useEffect(() => {
     const root = document.documentElement;
     if (darkMode) {
@@ -127,7 +153,6 @@ function AppContent() {
     }
   }, [darkMode]);
 
-  // Persist local fallback data
   useEffect(() => {
     try {
       localStorage.setItem(LOCAL_PROFILES_KEY, JSON.stringify(localProfiles));
@@ -144,7 +169,6 @@ function AppContent() {
     }
   }, [localLogs]);
 
-  // Firebase Auth listener
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
@@ -153,7 +177,6 @@ function AppContent() {
     return unsub;
   }, []);
 
-  // Firestore live sync gated strictly on authReady & uid
   const uid = user?.uid ?? null;
   useEffect(() => {
     if (!authReady || !uid) {
@@ -194,36 +217,82 @@ function AppContent() {
     return profiles.find((p) => p.quickTileEnabled) ?? profiles[0];
   }, [profiles, selectedProfileId]);
 
-  // Sync active profile rules to Android APK Quick Settings Tile bridge when running inside native APK
+  // Sync active profile to standalone Android APK VpnService & Quick Settings Tile
   useEffect(() => {
-    if (!activeProfile) return;
-    const bridge = (
-      window as unknown as {
-        FortiQuickAndroid?: {
-          syncQuickTileConfig?: (label: string, bypassCsv: string, appsCsv: string) => void;
-        };
-      }
-    ).FortiQuickAndroid;
-    if (bridge?.syncQuickTileConfig) {
-      bridge.syncQuickTileConfig(
-        activeProfile.quickTileLabel || activeProfile.name,
-        activeProfile.bypassNetworks.join(','),
-        activeProfile.autoTriggerApps.join(','),
-      );
-    }
+    const bridge = getNativeBridge();
+    if (!bridge || !activeProfile) return;
+    bridge.syncActiveProfile?.(
+      JSON.stringify({
+        id: activeProfile.id,
+        name: activeProfile.name,
+        host: activeProfile.host,
+        port: activeProfile.port,
+        realm: activeProfile.realm,
+        username: activeProfile.username,
+        trustedCert: activeProfile.trustedCert,
+        splitTunnel: activeProfile.splitTunnel,
+        ignoreInvalidCert: activeProfile.ignoreInvalidCert,
+        quickTileLabel: activeProfile.quickTileLabel || activeProfile.name,
+        perAppMode: activeProfile.perAppMode,
+        autoTriggerApps: activeProfile.autoTriggerApps,
+        bypassNetworks: activeProfile.bypassNetworks,
+      }),
+    );
+
+    const hasSaved = Boolean(bridge.hasEncryptedPassword?.(activeProfile.id));
+    setNativeStatus((prev) => ({ ...prev, isNativeApp: true, hasSavedPassword: hasSaved }));
   }, [activeProfile]);
 
-  // Live elapsed timer when connected
+  // Poll native Android VpnService status ONLY when running inside the Android APK
   useEffect(() => {
-    if (!connectedProfileId || !connectedSinceMs) {
-      setElapsedSec(0);
+    const bridge = getNativeBridge();
+    if (!bridge) return;
+    const poll = () => {
+      try {
+        const raw = bridge.getTunnelStatusJson?.();
+        if (!raw) return;
+        const parsed = JSON.parse(raw) as {
+          state?: NativeTunnelStatus['state'];
+          detail?: string;
+          ip?: string;
+        };
+        setNativeStatus((prev) => ({
+          ...prev,
+          isNativeApp: true,
+          state: parsed.state ?? 'DISCONNECTED',
+          detail: parsed.detail ?? 'Kapalı',
+          ip: parsed.ip ?? '',
+          hasSavedPassword: activeProfile
+            ? Boolean(bridge.hasEncryptedPassword?.(activeProfile.id))
+            : false,
+        }));
+      } catch {
+        // Ignore parse error
+      }
+    };
+    poll();
+    const timer = window.setInterval(poll, 1500);
+    return () => window.clearInterval(timer);
+  }, [activeProfile]);
+
+  const effectiveConnected = nativeStatus.isNativeApp
+    ? nativeStatus.state === 'CONNECTED'
+    : Boolean(connectedProfileId);
+
+  useEffect(() => {
+    if (!effectiveConnected || !connectedSinceMs) {
+      if (effectiveConnected && !connectedSinceMs) {
+        setConnectedSinceMs(Date.now());
+      } else {
+        setElapsedSec(0);
+      }
       return;
     }
     const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - connectedSinceMs) / 1000)));
     tick();
     const interval = window.setInterval(tick, 1000);
     return () => window.clearInterval(interval);
-  }, [connectedProfileId, connectedSinceMs]);
+  }, [effectiveConnected, connectedSinceMs]);
 
   const appendLog = useCallback(
     async (profile: VpnProfile, action: ConnectionAction, durationSec = 0, latencyMs = 0) => {
@@ -248,7 +317,6 @@ function AppContent() {
     [uid],
   );
 
-  // Automatic bypass when user enters a trusted Wi-Fi SSID while VPN is connected
   useEffect(() => {
     if (!connectedProfileId || !activeProfile || connectedProfileId !== activeProfile.id) return;
     const ssid = currentWifiSsid.trim();
@@ -258,6 +326,7 @@ function AppContent() {
     );
     if (matchesBypass) {
       const duration = connectedSinceMs ? Math.floor((Date.now() - connectedSinceMs) / 1000) : 0;
+      getNativeBridge()?.disconnectVpn?.();
       setConnectedProfileId(null);
       setConnectedSinceMs(null);
       void appendLog(activeProfile, 'bypassed_network', duration, 0);
@@ -267,6 +336,7 @@ function AppContent() {
 
   const handleToggleVpn = useCallback(
     async (profile: VpnProfile) => {
+      const bridge = getNativeBridge();
       const ssid = currentWifiSsid.trim();
       const isBypassed =
         Boolean(ssid) &&
@@ -278,26 +348,75 @@ function AppContent() {
         return;
       }
 
-      if (connectedProfileId === profile.id) {
+      const currentlyOn = bridge
+        ? nativeStatus.state === 'CONNECTED' || nativeStatus.state === 'CONNECTING'
+        : connectedProfileId === profile.id;
+
+      if (currentlyOn) {
         const duration = connectedSinceMs
           ? Math.max(1, Math.floor((Date.now() - connectedSinceMs) / 1000))
           : 0;
+        bridge?.disconnectVpn?.();
         setConnectedProfileId(null);
         setConnectedSinceMs(null);
         await appendLog(profile, 'disconnected', duration, 0);
         showToast(`${profile.name} bağlantısı kapatıldı.`);
+        return;
+      }
+
+      // Starting connection
+      if (bridge) {
+        const hasStoredPass = Boolean(bridge.hasEncryptedPassword?.(profile.id));
+        if (!sessionPassword && !hasStoredPass) {
+          showToast('Bağlanmak için lütfen iş yeri VPN parolanızı girin.');
+          return;
+        }
+        bridge.syncActiveProfile?.(
+          JSON.stringify({
+            id: profile.id,
+            name: profile.name,
+            host: profile.host,
+            port: profile.port,
+            realm: profile.realm,
+            username: profile.username,
+            trustedCert: profile.trustedCert,
+            splitTunnel: profile.splitTunnel,
+            ignoreInvalidCert: profile.ignoreInvalidCert,
+            quickTileLabel: profile.quickTileLabel || profile.name,
+            perAppMode: profile.perAppMode,
+            autoTriggerApps: profile.autoTriggerApps,
+            bypassNetworks: profile.bypassNetworks,
+          }),
+        );
+        if (sessionPassword && rememberOnDevice) {
+          bridge.saveEncryptedPassword?.(profile.id, sessionPassword);
+        }
+        bridge.connectVpn?.(sessionPassword);
+        setSelectedProfileId(profile.id);
+        setConnectedProfileId(profile.id);
+        setConnectedSinceMs(Date.now());
+        await appendLog(profile, 'launched_android', 0, profile.lastLatencyMs || 0);
+        showToast(`${profile.name} yerleşik Android SSL VPN tüneli başlatılıyor...`);
       } else {
         setSelectedProfileId(profile.id);
         setConnectedProfileId(profile.id);
         setConnectedSinceMs(Date.now());
         await appendLog(profile, 'connected', 0, profile.lastLatencyMs || 0);
-        showToast(`${profile.name} SSL VPN oturumu başlatıldı.`);
+        showToast(`${profile.name} oturumu aktif (gerçek tünel için Android APK kullanın).`);
       }
     },
-    [appendLog, connectedProfileId, connectedSinceMs, currentWifiSsid, showToast],
+    [
+      appendLog,
+      connectedProfileId,
+      connectedSinceMs,
+      currentWifiSsid,
+      nativeStatus.state,
+      rememberOnDevice,
+      sessionPassword,
+      showToast,
+    ],
   );
 
-  // Handle Android PWA Shortcut & Deep Link query params once
   useEffect(() => {
     if (deepLinkHandledRef.current || profiles.length === 0) return;
     const params = new URLSearchParams(window.location.search);
@@ -431,6 +550,7 @@ function AppContent() {
   const handleDeleteProfile = useCallback(
     async (profileId: string) => {
       if (connectedProfileId === profileId) {
+        getNativeBridge()?.disconnectVpn?.();
         setConnectedProfileId(null);
         setConnectedSinceMs(null);
       }
@@ -460,7 +580,7 @@ function AppContent() {
     setAuthBusy(true);
     try {
       await signInWithPopup(auth, googleProvider);
-      showToast('Google hesabı bağlandı — profilleriniz Android ile eşitleniyor.');
+      showToast('Google hesabı bağlandı — profilleriniz telefon ve tabletinizle eşitleniyor.');
     } catch {
       showToast('Giriş iptal edildi veya popup engellendi.');
     } finally {
@@ -485,7 +605,7 @@ function AppContent() {
   const navItems: { id: TabKey; label: string; shortLabel: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'shortcuts', label: 'Kısayollar', shortLabel: 'Kısayol', icon: Zap },
     { id: 'profiles', label: 'Profiller', shortLabel: 'Profiller', icon: SlidersHorizontal },
-    { id: 'android', label: 'Android Köprüsü', shortLabel: 'Android', icon: Smartphone },
+    { id: 'android', label: 'Android APK', shortLabel: 'Android', icon: Smartphone },
     { id: 'history', label: 'Geçmiş', shortLabel: 'Geçmiş', icon: History },
   ];
 
@@ -494,7 +614,6 @@ function AppContent() {
       {/* Desktop Top Bar (Strict 3-Zone Top Bar Contract) + Mobile Compact Top Bar */}
       <header className="sticky top-0 z-30 bg-white/90 dark:bg-[#0F172A]/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 lg:h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-line Brand Wordmark */}
           <button
             type="button"
             onClick={() => setActiveTab('shortcuts')}
@@ -504,7 +623,6 @@ function AppContent() {
             <span>FortiQuick</span>
           </button>
 
-          {/* Zone 2: 4 Clean Single-Line Nav Links (Desktop) */}
           <nav className="hidden lg:flex items-center gap-7 text-sm font-medium" aria-label="Ana gezinme">
             {navItems.map((item) => {
               const active = activeTab === item.id;
@@ -525,7 +643,6 @@ function AppContent() {
             })}
           </nav>
 
-          {/* Zone 3: 1 Primary Action */}
           <div className="shrink-0">
             <button
               type="button"
@@ -542,23 +659,21 @@ function AppContent() {
         </div>
       </header>
 
-      {/* Main Workspace */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 pt-5 pb-24 lg:pb-12">
-        {/* Workspace Utility Row (Cloud Sync + PWA Install + Theme Toggle — outside Header) */}
         <div className="mb-6 flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-200/80 dark:border-slate-800/80">
           <div className="flex items-center gap-2.5 text-xs text-slate-600 dark:text-slate-400 min-w-0">
             {isCloudMode ? (
               <>
                 <Cloud className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
                 <span className="truncate">
-                  Bulut Eşitleme Aktif · <strong className="text-slate-800 dark:text-slate-200">{user?.email}</strong>
+                  Telefon &amp; Tablet Eşitlemesi Aktif · <strong className="text-slate-800 dark:text-slate-200">{user?.email}</strong>
                 </span>
               </>
             ) : (
               <>
                 <CloudOff className="w-4 h-4 text-slate-400 shrink-0" />
                 <span className="truncate">
-                  Cihaz İçi Mod · Android ve masaüstü arası eşitlemek için Google ile giriş yapın
+                  Cihaz İçi Mod · Telefon ve tabletiniz arasında profilleri eşitlemek için giriş yapın
                 </span>
               </>
             )}
@@ -605,7 +720,6 @@ function AppContent() {
           </div>
         )}
 
-        {/* Helpful first-time cloud onboarding when signed in with 0 cloud profiles */}
         {isCloudMode && profiles.length === 0 && activeTab === 'shortcuts' && (
           <div className="mb-6 rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div>
@@ -638,7 +752,6 @@ function AppContent() {
           </div>
         )}
 
-        {/* Active View */}
         {activeTab === 'shortcuts' && (
           <QuickControlDeck
             profiles={profiles}
@@ -647,15 +760,16 @@ function AppContent() {
             elapsedSec={elapsedSec}
             currentWifiSsid={currentWifiSsid}
             onChangeWifiSsid={setCurrentWifiSsid}
+            sessionPassword={sessionPassword}
+            onChangeSessionPassword={setSessionPassword}
+            rememberOnDevice={rememberOnDevice}
+            onChangeRememberOnDevice={setRememberOnDevice}
+            nativeStatus={nativeStatus}
             probingId={probingId}
             lastProbe={lastProbe}
             onSelectProfile={setSelectedProfileId}
             onToggleVpn={handleToggleVpn}
             onProbeGateway={handleProbeGateway}
-            onLaunchAndroidClient={(profile) => {
-              void appendLog(profile, 'launched_android', 0, 0);
-              showToast('Android FortiClient VPN başlatma isteği gönderildi.');
-            }}
             onEditProfile={(profile) => {
               setActiveTab('profiles');
               setEditingProfile(profile);
@@ -687,6 +801,7 @@ function AppContent() {
             activeProfile={activeProfile}
             connectedProfileId={connectedProfileId}
             currentWifiSsid={currentWifiSsid}
+            isNativeApp={nativeStatus.isNativeApp}
             onSelectProfile={setSelectedProfileId}
             onToggleVpn={handleToggleVpn}
             onEditProfile={(profile) => {
@@ -701,7 +816,6 @@ function AppContent() {
         )}
       </main>
 
-      {/* Fixed Mobile Bottom Navigation Bar (Natural Thumb Zone, 4 Tabs) */}
       <nav
         aria-label="Mobil alt gezinme"
         className="lg:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#0F172A]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-safe"
@@ -729,7 +843,6 @@ function AppContent() {
         </div>
       </nav>
 
-      {/* Non-intrusive Toast Notification */}
       {toastMessage && (
         <div
           role="status"

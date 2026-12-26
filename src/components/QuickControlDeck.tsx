@@ -1,19 +1,29 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Activity,
   AppWindow,
   ExternalLink,
+  Eye,
+  EyeOff,
+  KeyRound,
   Power,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
-  Smartphone,
   Wifi,
   WifiOff,
 } from 'lucide-react';
 import type { ProbeResult, VpnProfile } from '../types/vpn';
 import { AUTH_METHOD_LABELS, PRESET_ANDROID_APPS } from '../types/vpn';
-import { buildAndroidFortiClientIntent, buildSafePortalUrl } from '../lib/exporters';
+import { buildSafePortalUrl } from '../lib/exporters';
+
+export interface NativeTunnelStatus {
+  isNativeApp: boolean;
+  state: 'DISCONNECTED' | 'CONNECTING' | 'CONNECTED' | 'BYPASSED' | 'ERROR';
+  detail: string;
+  ip: string;
+  hasSavedPassword: boolean;
+}
 
 interface QuickControlDeckProps {
   profiles: VpnProfile[];
@@ -22,12 +32,16 @@ interface QuickControlDeckProps {
   elapsedSec: number;
   currentWifiSsid: string;
   onChangeWifiSsid: (ssid: string) => void;
+  sessionPassword: string;
+  onChangeSessionPassword: (val: string) => void;
+  rememberOnDevice: boolean;
+  onChangeRememberOnDevice: (val: boolean) => void;
+  nativeStatus: NativeTunnelStatus;
   probingId: string | null;
   lastProbe: ProbeResult | null;
   onSelectProfile: (profileId: string) => void;
   onToggleVpn: (profile: VpnProfile) => void;
   onProbeGateway: (profile: VpnProfile) => void;
-  onLaunchAndroidClient: (profile: VpnProfile) => void;
   onEditProfile: (profile: VpnProfile) => void;
   onOpenAndroidBridge: () => void;
   onCreateProfile: () => void;
@@ -52,16 +66,22 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
   elapsedSec,
   currentWifiSsid,
   onChangeWifiSsid,
+  sessionPassword,
+  onChangeSessionPassword,
+  rememberOnDevice,
+  onChangeRememberOnDevice,
+  nativeStatus,
   probingId,
   lastProbe,
   onSelectProfile,
   onToggleVpn,
   onProbeGateway,
-  onLaunchAndroidClient,
   onEditProfile,
   onOpenAndroidBridge,
   onCreateProfile,
 }) => {
+  const [showPassword, setShowPassword] = useState(false);
+
   if (!activeProfile) {
     return (
       <div className="rounded-2xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-8 text-center">
@@ -69,7 +89,7 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
           Henüz kayıtlı SSL VPN profili yok
         </h2>
         <p className="mt-2 text-sm text-slate-600 dark:text-slate-400 max-w-md mx-auto">
-          İş yerinizin Fortinet FortiGate SSL VPN sunucu adresini ve portunu ekleyerek tek dokunuşla bağlantı kısayolu oluşturun.
+          İş yerinizin SSL VPN sunucu adresi, portu ve kullanıcı adını ekleyerek bağımsız bağlantı profilinizi oluşturun.
         </p>
         <button
           type="button"
@@ -82,30 +102,36 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
     );
   }
 
-  const isConnected = connectedProfileId === activeProfile.id;
+  const isConnected =
+    nativeStatus.isNativeApp
+      ? nativeStatus.state === 'CONNECTED'
+      : connectedProfileId === activeProfile.id;
+  const isConnecting = nativeStatus.isNativeApp && nativeStatus.state === 'CONNECTING';
   const isProbing = probingId === activeProfile.id;
   const trimmedSsid = currentWifiSsid.trim();
   const isBypassedByNetwork =
-    Boolean(trimmedSsid) &&
-    activeProfile.bypassNetworks.some((n) => n.toLowerCase() === trimmedSsid.toLowerCase());
+    (nativeStatus.isNativeApp && nativeStatus.state === 'BYPASSED') ||
+    (Boolean(trimmedSsid) &&
+      activeProfile.bypassNetworks.some((n) => n.toLowerCase() === trimmedSsid.toLowerCase()));
 
   const pinnedProfiles = profiles.filter((p) => p.pinnedShortcut);
   const shortcutProfiles = pinnedProfiles.length > 0 ? pinnedProfiles : profiles.slice(0, 4);
   const safePortalUrl = buildSafePortalUrl(activeProfile);
-  const androidIntentUrl = buildAndroidFortiClientIntent();
 
   const knownBypassChoices = Array.from(
     new Set(profiles.flatMap((p) => p.bypassNetworks).filter(Boolean)),
   ).slice(0, 4);
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-      {/* Primary Power Control Card (Dominant Visual Anchor) */}
-      <section className="lg:col-span-5 rounded-3xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6 sm:p-7">
+    <div className="grid grid-cols-1 md:grid-cols-12 gap-6 items-start">
+      {/* Primary Standalone SSL VPN Control Card */}
+      <section className="md:col-span-5 rounded-3xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6 sm:p-7">
         <div className="flex items-start justify-between gap-4">
           <div className="min-w-0">
             <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-              Seçili SSL VPN Geçidi
+              {nativeStatus.isNativeApp
+                ? 'Bağımsız Android VPN Servisi'
+                : 'Seçili SSL VPN Profili'}
             </p>
             <h1 className="mt-1 text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50 truncate">
               {activeProfile.name}
@@ -126,7 +152,7 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
         </div>
 
         {/* Central Tactile Power Button */}
-        <div className="my-7 flex flex-col items-center">
+        <div className="my-6 flex flex-col items-center">
           <button
             type="button"
             onClick={() => onToggleVpn(activeProfile)}
@@ -137,12 +163,20 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
                 ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 border-2 border-amber-400 dark:border-amber-700 focus-visible:outline-amber-500'
                 : isConnected
                   ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-600/25 hover:bg-emerald-700 focus-visible:outline-emerald-600'
-                  : 'bg-[#D92D20] text-white shadow-lg shadow-red-600/20 hover:bg-[#B42318] focus-visible:outline-red-600'
+                  : isConnecting
+                    ? 'bg-slate-900 dark:bg-slate-200 text-white dark:text-slate-900'
+                    : 'bg-[#D92D20] text-white shadow-lg shadow-red-600/20 hover:bg-[#B42318] focus-visible:outline-red-600'
             }`}
           >
             <Power className="w-10 h-10 stroke-[2.2]" />
             <span className="mt-2 text-xs font-semibold tracking-wide">
-              {isBypassedByNetwork ? 'Pas Geçildi' : isConnected ? 'Bağlantıyı Kes' : 'Hızlı Bağlan'}
+              {isBypassedByNetwork
+                ? 'Pas Geçildi'
+                : isConnecting
+                  ? 'Bağlanıyor...'
+                  : isConnected
+                    ? 'Bağlantıyı Kes'
+                    : 'Bağlan'}
             </span>
           </button>
 
@@ -153,14 +187,20 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
                 <>
                   <Wifi className="w-4 h-4 text-amber-600 dark:text-amber-400" />
                   <span className="text-amber-700 dark:text-amber-300">
-                    Güvenilen Ağda VPN Pas Geçildi ({trimmedSsid})
+                    Güvenilen Ağda VPN Pas Geçildi{trimmedSsid ? ` (${trimmedSsid})` : ''}
                   </span>
                 </>
               ) : isConnected ? (
                 <>
                   <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" aria-hidden="true" />
-                  <span className="text-emerald-700 dark:text-emerald-400">SSL VPN Oturumu Açık</span>
+                  <span className="text-emerald-700 dark:text-emerald-400">
+                    {nativeStatus.isNativeApp && nativeStatus.ip
+                      ? `Bağlı · ${nativeStatus.ip}`
+                      : 'SSL VPN Tüneli Açık'}
+                  </span>
                 </>
+              ) : nativeStatus.isNativeApp && nativeStatus.state === 'ERROR' ? (
+                <span className="text-red-600 dark:text-red-400">{nativeStatus.detail}</span>
               ) : (
                 <span className="text-slate-600 dark:text-slate-400">Bağlantı Hazır · Kapalı</span>
               )}
@@ -180,41 +220,92 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
           </div>
         </div>
 
-        {/* Action Strip: Android Native Launch + Gateway TLS Probe */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-4 border-t border-slate-100 dark:border-slate-800">
-          <a
-            href={androidIntentUrl}
-            onClick={() => onLaunchAndroidClient(activeProfile)}
-            className="min-h-[44px] px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-medium flex items-center justify-center gap-2 hover:opacity-90 transition-opacity whitespace-nowrap"
-          >
-            <Smartphone className="w-4 h-4 shrink-0" />
-            FortiClient&apos;ı Aç
-          </a>
+        {/* Username & Local-Only Password Entry */}
+        <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-3">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-slate-700 dark:text-slate-300 inline-flex items-center gap-1.5">
+              <KeyRound className="w-3.5 h-3.5 text-slate-400" />
+              Kullanıcı: <strong className="font-mono">{activeProfile.username || 'Tanımsız'}</strong>
+            </span>
+            {nativeStatus.isNativeApp && nativeStatus.hasSavedPassword && (
+              <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                Cihazda şifreli kayıtlı
+              </span>
+            )}
+          </div>
 
+          <div className="relative">
+            <label htmlFor="vpn-session-password" className="sr-only">
+              SSL VPN Parolası
+            </label>
+            <input
+              id="vpn-session-password"
+              type={showPassword ? 'text' : 'password'}
+              autoComplete="current-password"
+              value={sessionPassword}
+              onChange={(e) => onChangeSessionPassword(e.target.value)}
+              placeholder={
+                nativeStatus.isNativeApp && nativeStatus.hasSavedPassword
+                  ? 'Cihazda şifreli parola kayıtlı (değiştirmek için yazın)'
+                  : 'İş yeri VPN parolanız (buluta gönderilmez)'
+              }
+              className="w-full min-h-[44px] pl-3.5 pr-11 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900 dark:focus:ring-slate-200"
+            />
+            <button
+              type="button"
+              onClick={() => setShowPassword((prev) => !prev)}
+              aria-label={showPassword ? 'Parolayı gizle' : 'Parolayı göster'}
+              className="absolute right-1 top-1/2 -translate-y-1/2 min-h-[38px] min-w-[38px] flex items-center justify-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            >
+              {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            </button>
+          </div>
+
+          {nativeStatus.isNativeApp && (
+            <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={rememberOnDevice}
+                onChange={(e) => onChangeRememberOnDevice(e.target.checked)}
+                className="w-4 h-4 accent-[#D92D20] rounded"
+              />
+              <span>Quick Settings ile tek dokunuş için parolayı bu cihazda şifreli sakla</span>
+            </label>
+          )}
+        </div>
+
+        {/* Action Strip: Live Gateway Probe + Optional Web Portal */}
+        <div className="mt-4 pt-4 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <button
             type="button"
             onClick={() => onProbeGateway(activeProfile)}
             disabled={isProbing}
-            className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 text-xs font-medium flex items-center justify-center gap-2 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors disabled:opacity-60 whitespace-nowrap"
+            className="min-h-[44px] px-4 py-2.5 rounded-xl bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 text-xs font-medium flex items-center justify-center gap-2 hover:opacity-90 transition-opacity disabled:opacity-60 whitespace-nowrap"
           >
             <Activity className="w-4 h-4 shrink-0" />
-            {isProbing ? 'Sunucu Test Ediliyor...' : 'Sunucu & SSL Testi'}
+            {isProbing ? 'Test Ediliyor...' : 'Sunucu & SSL Testi'}
           </button>
-        </div>
 
-        {safePortalUrl && (
-          <div className="mt-2.5">
+          {safePortalUrl ? (
             <a
               href={safePortalUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="min-h-[44px] w-full px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium flex items-center justify-center gap-2 hover:bg-slate-50 dark:hover:bg-slate-800/60 transition-colors"
+              className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 text-xs font-medium flex items-center justify-center gap-2 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
             >
               <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-              SSL VPN Web Portalına Git ({activeProfile.host})
+              Web Portalı Aç
             </a>
-          </div>
-        )}
+          ) : (
+            <button
+              type="button"
+              onClick={onOpenAndroidBridge}
+              className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 text-xs font-medium flex items-center justify-center gap-2 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap"
+            >
+              Android APK Kurulumu
+            </button>
+          )}
+        </div>
 
         {/* Live Gateway Probe Diagnostics */}
         {lastProbe && lastProbe.host === activeProfile.host && (
@@ -254,16 +345,15 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
       </section>
 
       {/* Right Column: Quick Toggle Shortcut Tiles + Trusted Network Bypass + App Triggers */}
-      <div className="lg:col-span-7 space-y-6">
-        {/* Android Quick-Settings-Style Shortcut Grid */}
+      <div className="md:col-span-7 space-y-6">
         <section className="rounded-3xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6">
           <div className="flex items-center justify-between gap-4">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                Hızlı Aç / Kapa Kısayolları
+                Hızlı Aç / Kapa Profilleri
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                Tek dokunuşla profil değiştirin veya SSL VPN bağlantısını açıp kapatın.
+                Telefon ve tabletinizde FortiClient olmadan doğrudan kendi SSL VPN profilinizi yönetin.
               </p>
             </div>
             <button
@@ -271,13 +361,16 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
               onClick={onOpenAndroidBridge}
               className="min-h-[40px] px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white underline underline-offset-4 whitespace-nowrap shrink-0"
             >
-              Quick Settings Kur
+              Android APK &amp; Tile
             </button>
           </div>
 
           <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
             {shortcutProfiles.map((profile) => {
-              const tileActive = connectedProfileId === profile.id;
+              const tileActive =
+                nativeStatus.isNativeApp
+                  ? nativeStatus.state === 'CONNECTED' && activeProfile.id === profile.id
+                  : connectedProfileId === profile.id;
               const tileSelected = activeProfile.id === profile.id;
               const tileBypassed =
                 Boolean(trimmedSsid) &&
@@ -338,7 +431,7 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
                             : 'Hazır'}
                     </span>
                     <span aria-hidden="true">·</span>
-                    <span>{profile.useDtls ? 'DTLS' : 'TLS'}</span>
+                    <span>{profile.splitTunnel ? 'Split Tunnel' : 'Tam Tünel'}</span>
                     {profile.autoTriggerApps.length > 0 && (
                       <>
                         <span aria-hidden="true">·</span>
@@ -354,7 +447,7 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
 
         {/* Active Network Bypass Check + Per-App Auto-Trigger Overview */}
         <section className="rounded-3xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 p-6">
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             {/* Trusted Wi-Fi Bypass Control */}
             <div>
               <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -366,7 +459,7 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
                 <h3>Güvenilen Ağ Pas Geçme</h3>
               </div>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                Ofis Wi-Fi ağındayken VPN otomatik devre dışı kalır. Mevcut ağ adını girerek kuralı anında test edin.
+                Belirlediğiniz ofis Wi-Fi ağlarında VPN bağlantısı otomatik olarak pas geçilir.
               </p>
 
               <div className="mt-3">
@@ -413,17 +506,17 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
             </div>
 
             {/* Per-App Auto-VPN Trigger Summary */}
-            <div className="md:border-l md:border-slate-100 dark:md:border-slate-800 md:pl-6">
+            <div className="lg:border-l lg:border-slate-100 dark:lg:border-slate-800 lg:pl-6">
               <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
                 <AppWindow className="w-4 h-4 text-slate-600 dark:text-slate-400" />
-                <h3>Uygulama Bazlı Otomatik VPN</h3>
+                <h3>Uygulama Bazlı VPN</h3>
               </div>
               <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
                 {activeProfile.perAppMode === 'off'
-                  ? 'Bu profil için otomatik uygulama tetikleyici kapalı.'
+                  ? 'Tüm cihaz trafiği standart kurallarla yönlendirilir.'
                   : activeProfile.perAppMode === 'auto_connect'
-                    ? 'Aşağıdaki Android uygulamaları açıldığında (güvenilen Wi-Fi dışında) VPN otomatik başlatılır:'
-                    : 'Yalnızca seçili uygulamaların trafiği SSL VPN tünelinden geçirilir:'}
+                    ? 'Seçili uygulamalar açıldığında (güvenilen Wi-Fi dışında) VPN otomatik başlar:'
+                    : 'Yalnızca seçili uygulamalar Android VpnService tünelinden geçer:'}
               </p>
 
               {activeProfile.autoTriggerApps.length > 0 ? (
@@ -446,7 +539,7 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
                 </ul>
               ) : (
                 <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
-                  Henüz tetikleyici uygulama seçilmedi.
+                  Henüz uygulama seçilmedi.
                 </p>
               )}
 

@@ -68,10 +68,10 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50">
-            Fortinet SSL VPN Profilleri
+            Bağımsız SSL VPN Profilleri
           </h1>
           <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
-            Sunucu adresleri, sertifika parmak izleri, uygulama tetikleyicileri ve güvenilen Wi-Fi pas geçme kuralları.
+            Kullanıcı adı ve parola ile bağlanan SSL VPN profilleri, uygulama tetikleyicileri ve güvenilen Wi-Fi pas geçme kuralları.
           </p>
         </div>
         <button

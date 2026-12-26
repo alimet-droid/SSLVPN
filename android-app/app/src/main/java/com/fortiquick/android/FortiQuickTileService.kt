@@ -1,101 +1,138 @@
 package com.fortiquick.android
 
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.net.wifi.WifiManager
+import android.net.VpnService
 import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 
+/**
+ * Native Android Quick Settings Tile that toggles our standalone SslVpnTunnelService directly.
+ * Zero dependency on FortiClient.
+ */
 class FortiQuickTileService : TileService() {
+
+    companion object {
+        fun requestTileSync(ctx: Context) {
+            try {
+                requestListeningState(ctx, ComponentName(ctx, FortiQuickTileService::class.java))
+            } catch (_: Exception) {
+                // Ignore if tile not pinned
+            }
+        }
+    }
 
     override fun onStartListening() {
         super.onStartListening()
-        refreshTileState()
+        refreshTile()
     }
 
     override fun onClick() {
         super.onClick()
-        val bypassSsid = currentBypassedSsid()
-        if (bypassSsid != null) {
+        val profile = VpnConfigStore.loadActiveProfile(this)
+        if (profile == null || profile.host.isBlank()) {
+            openMainApp()
+            return
+        }
+
+        // Disconnect if currently active or connecting
+        if (SslVpnTunnelService.currentState == "CONNECTED" || SslVpnTunnelService.currentState == "CONNECTING") {
+            val stopIntent = Intent(this, SslVpnTunnelService::class.java)
+                .setAction(SslVpnTunnelService.ACTION_DISCONNECT)
+            startService(stopIntent)
+            refreshTile()
+            return
+        }
+
+        // Check trusted Wi-Fi bypass first
+        val bypassedSsid = SslVpnTunnelService.findMatchingBypassSsid(this, profile.bypassNetworks)
+        if (bypassedSsid != null) {
             qsTile?.apply {
-                state = Tile.STATE_INACTIVE
+                state = Tile.STATE_UNAVAILABLE
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    subtitle = "Pas ($bypassSsid)"
+                    subtitle = "Pas ($bypassedSsid)"
                 }
                 updateTile()
             }
             return
         }
 
-        val targetIntent = (
-            packageManager.getLaunchIntentForPackage("com.fortinet.forticlient_fa")
-                ?: Intent(this, MainActivity::class.java)
-            ).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-
-        qsTile?.apply {
-            state = if (state == Tile.STATE_ACTIVE) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
-            updateTile()
+        // Ensure Android VPN permission and saved password exist; otherwise open app to confirm once
+        val needsConsent = VpnService.prepare(this) != null
+        val hasPassword = VpnConfigStore.hasSavedPassword(this, profile.id)
+        if (needsConsent || !hasPassword) {
+            openMainApp()
+            return
         }
 
+        val startIntent = Intent(this, SslVpnTunnelService::class.java)
+            .setAction(SslVpnTunnelService.ACTION_CONNECT)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(startIntent)
+        } else {
+            startService(startIntent)
+        }
+        refreshTile()
+    }
+
+    private fun refreshTile() {
+        val profile = VpnConfigStore.loadActiveProfile(this)
+        val bypassSsid = if (profile != null) {
+            SslVpnTunnelService.findMatchingBypassSsid(this, profile.bypassNetworks)
+        } else {
+            null
+        }
+
+        qsTile?.apply {
+            label = profile?.quickTileLabel?.ifBlank { profile.name } ?: getString(R.string.tile_label)
+            when {
+                bypassSsid != null -> {
+                    state = Tile.STATE_UNAVAILABLE
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        subtitle = "Pas ($bypassSsid)"
+                    }
+                }
+                SslVpnTunnelService.currentState == "CONNECTED" -> {
+                    state = Tile.STATE_ACTIVE
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        subtitle = SslVpnTunnelService.assignedTunnelIp.ifBlank { "Bağlı" }
+                    }
+                }
+                SslVpnTunnelService.currentState == "CONNECTING" -> {
+                    state = Tile.STATE_ACTIVE
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        subtitle = "Bağlanıyor"
+                    }
+                }
+                else -> {
+                    state = Tile.STATE_INACTIVE
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        subtitle = "Kapalı"
+                    }
+                }
+            }
+            updateTile()
+        }
+    }
+
+    private fun openMainApp() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val pendingIntent = PendingIntent.getActivity(
+            val pi = PendingIntent.getActivity(
                 this,
-                1001,
-                targetIntent,
+                2001,
+                intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            startActivityAndCollapse(pendingIntent)
+            startActivityAndCollapse(pi)
         } else {
             @Suppress("DEPRECATION")
-            startActivityAndCollapse(targetIntent)
-        }
-    }
-
-    private fun refreshTileState() {
-        val prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-        val savedLabel = prefs.getString(MainActivity.KEY_TILE_LABEL, null)
-        val bypassSsid = currentBypassedSsid()
-
-        qsTile?.apply {
-            label = if (!savedLabel.isNullOrBlank()) savedLabel else getString(R.string.tile_label)
-            if (bypassSsid != null) {
-                state = Tile.STATE_UNAVAILABLE
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    subtitle = "Pas ($bypassSsid)"
-                }
-            } else {
-                if (state == Tile.STATE_UNAVAILABLE) {
-                    state = Tile.STATE_INACTIVE
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    subtitle = if (state == Tile.STATE_ACTIVE) "Açık" else "Hazır"
-                }
-            }
-            updateTile()
-        }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun currentBypassedSsid(): String? {
-        val prefs = getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE)
-        val rawList = prefs.getString(MainActivity.KEY_BYPASS_SSIDS, "") ?: ""
-        val trustedSsids = rawList
-            .split(",")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-
-        if (trustedSsids.isEmpty()) return null
-
-        return try {
-            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            val ssid = wifiManager?.connectionInfo?.ssid?.trim('"') ?: return null
-            trustedSsids.firstOrNull { it.equals(ssid, ignoreCase = true) }
-        } catch (_: SecurityException) {
-            null
+            startActivityAndCollapse(intent)
         }
     }
 }

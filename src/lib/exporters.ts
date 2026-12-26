@@ -1,14 +1,5 @@
 import type { VpnProfile } from '../types/vpn';
 
-function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
-
 export function buildSafePortalUrl(profile: VpnProfile): string | null {
   const host = profile.host.trim();
   if (!host || !/^[a-zA-Z0-9.-]+$/.test(host)) return null;
@@ -25,56 +16,15 @@ export function buildSafePortalUrl(profile: VpnProfile): string | null {
   }
 }
 
-export function buildAndroidFortiClientIntent(): string {
-  return 'intent://#Intent;package=com.fortinet.forticlient_fa;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;end';
-}
-
 export function buildQuickToggleDeepLink(profileId: string): string {
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   return `${origin}/?shortcut=${encodeURIComponent(profileId)}&action=toggle`;
 }
 
-export function generateFortiClientXml(profile: VpnProfile): string {
-  const serverAddress =
-    profile.realm.trim()
-      ? `${profile.host}:${profile.port}/${profile.realm.trim().replace(/^\/+/, '')}`
-      : `${profile.host}:${profile.port}`;
-
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<forticlient_configuration>
-  <vpn>
-    <sslvpn>
-      <options>
-        <enabled>1</enabled>
-        <prefer_sslvpn_dns>1</prefer_sslvpn_dns>
-        <dnscache_service_control>0</dnscache_service_control>
-        <use_legacy_ssl_adapter>0</use_legacy_ssl_adapter>
-        <prefer_dtls_tunnel>${profile.useDtls ? '1' : '0'}</prefer_dtls_tunnel>
-        <no_warn_invalid_server_certificate>${profile.ignoreInvalidCert ? '1' : '0'}</no_warn_invalid_server_certificate>
-      </options>
-      <connections>
-        <connection>
-          <name>${escapeXml(profile.name)}</name>
-          <description>${escapeXml(profile.notes || 'FortiQuick Android SSL VPN Profili')}</description>
-          <server>${escapeXml(serverAddress)}</server>
-          <username>${escapeXml(profile.username)}</username>
-          <sso_enabled>${profile.authMethod === 'saml' ? '1' : '0'}</sso_enabled>
-          <prompt_certificate>${profile.authMethod === 'cert' ? '1' : '0'}</prompt_certificate>
-          <keep_running>${profile.alwaysOn ? '1' : '0'}</keep_running>
-          <auto_reconnect>${profile.autoReconnect ? '1' : '0'}</auto_reconnect>
-          <warn_invalid_server_cert>${profile.ignoreInvalidCert ? '0' : '1'}</warn_invalid_server_cert>
-          <dual_stack>0</dual_stack>
-        </connection>
-      </connections>
-    </sslvpn>
-  </vpn>
-</forticlient_configuration>
-`;
-}
-
 export function generateOpenFortiVpnConf(profile: VpnProfile): string {
   const lines = [
-    `# FortiQuick — openfortivpn yapılandırması (${profile.name})`,
+    `# FortiQuick — Bağımsız openfortivpn yapılandırması (${profile.name})`,
+    `# FortiClient kurulumu gerektirmez — kullanıcı adı ve parola ile bağlanır`,
     `host = ${profile.host}`,
     `port = ${profile.port}`,
   ];
@@ -89,14 +39,15 @@ export function generateOpenFortiVpnConf(profile: VpnProfile): string {
 
 export function generateTermuxWidgetScript(profile: VpnProfile): string {
   const bypassList = profile.bypassNetworks.map((s) => `"${s.replace(/"/g, '\\"')}"`).join(' ');
-  const confSlug = profile.name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-|-$/g, '') || 'work-vpn';
+  const confSlug =
+    profile.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'work-vpn';
 
   return `#!/data/data/com.termux/files/usr/bin/bash
 # Kaydedilecek konum: ~/.shortcuts/fortiquick-${confSlug}.sh
-# Android Ana Ekran -> Termux:Widget ile tek dokunuşla aç/kapa
+# Bağımsız SSL VPN — FortiClient gerektirmez (openfortivpn + Wi-Fi pas geçme)
 
 PROFILE_NAME="${profile.name.replace(/"/g, '\\"')}"
 CONF_FILE="$HOME/.config/openfortivpn/${confSlug}.conf"
@@ -124,107 +75,67 @@ fi
 
 export function generateMacroDroidConfig(profile: VpnProfile): string {
   const payload = {
-    schema: 'fortiquick-android-automation/v1',
+    schema: 'fortiquick-standalone-android/v2',
+    independentClient: true,
+    targetPackage: 'com.fortiquick.android',
+    serviceActionConnect: 'com.fortiquick.android.ACTION_CONNECT',
+    serviceActionDisconnect: 'com.fortiquick.android.ACTION_DISCONNECT',
     profileName: profile.name,
     gateway: `${profile.host}:${profile.port}`,
-    realm: profile.realm || '/remote/login',
+    username: profile.username,
+    authMethod: 'username_password',
     quickSettingsTile: {
       enabled: profile.quickTileEnabled,
       tileLabel: profile.quickTileLabel || profile.name.slice(0, 16),
-      action: 'TOGGLE_FORTICLIENT_SSL_VPN',
-      targetPackage: 'com.fortinet.forticlient_fa',
+      builtInNativeTile: 'com.fortiquick.android.FortiQuickTileService',
     },
     perAppAutoConnect: {
       mode: profile.perAppMode,
       triggerPackages: profile.autoTriggerApps,
-      onAppForeground: profile.perAppMode === 'auto_connect' ? 'CONNECT_VPN_IF_NOT_BYPASSED' : 'ROUTE_ONLY',
+      onAppForeground: profile.perAppMode === 'auto_connect' ? 'START_FORTIQUICK_VPN_SERVICE' : 'PER_APP_TUNNEL_ONLY',
     },
     trustedNetworkBypass: {
       bypassSsids: profile.bypassNetworks,
-      onTrustedWifiConnected: 'DISCONNECT_OR_SKIP_VPN',
+      onTrustedWifiConnected: 'STOP_OR_BYPASS_VPN',
     },
     setupSteps: [
-      'MacroDroid içinde Yeni Makro oluşturun.',
-      `Tetikleyici 1: Hızlı Ayarlar Karesi (Etiket: ${profile.quickTileLabel || profile.name.slice(0, 16)}).`,
+      'FortiQuick APK kurulduğunda Bildirim Panelinde yerleşik Quick Settings karesi otomatik görünür (FortiClient gerekmez).',
       profile.autoTriggerApps.length > 0
-        ? `Tetikleyici 2: Uygulama Başlatıldı -> ${profile.autoTriggerApps.join(', ')}.`
-        : 'Tetikleyici 2: İstediğiniz iş uygulamalarını seçin.',
+        ? `Uygulama Tetikleyici (MacroDroid / Tasker): ${profile.autoTriggerApps.join(', ')} açıldığında com.fortiquick.android.ACTION_CONNECT yayınını tetikleyin.`
+        : 'Uygulama Tetikleyici: İstediğiniz iş uygulamalarını seçip profili güncelleyin.',
       profile.bypassNetworks.length > 0
-        ? `Kısıtlama (Pas Geçme): Wi-Fi Bağlı DEĞİL -> ${profile.bypassNetworks.join(', ')}.`
-        : 'Kısıtlama: Ofis Wi-Fi SSID adını "Bağlı Değil" olarak ekleyin.',
-      'Eylem: FortiClient VPN (com.fortinet.forticlient_fa) başlat ve profili aç.',
+        ? `Güvenilen Ağ Pas Geçme: ${profile.bypassNetworks.join(', ')} Wi-Fi ağlarında tünel otomatik pas geçilir.`
+        : 'Güvenilen Ağ Pas Geçme: Ofis Wi-Fi SSID adını profile ekleyin.',
     ],
   };
   return JSON.stringify(payload, null, 2);
 }
 
-export function generateAndroidTileKotlin(profile: VpnProfile): string {
+export function generateAndroidVpnSummaryKotlin(profile: VpnProfile): string {
   const appSet = profile.autoTriggerApps.map((a) => `"${a}"`).join(', ');
   const ssidSet = profile.bypassNetworks.map((s) => `"${s}"`).join(', ');
 
-  return `package com.fortiquick.android
+  return `// Bağımsız Android VpnService + Quick Settings Karesi (FortiClient Gerektirmez)
+// Dosya: android-app/app/src/main/java/com/fortiquick/android/SslVpnTunnelService.kt
+// Profil: ${profile.name} (${profile.host}:${profile.port})
 
-import android.content.Context
-import android.content.Intent
-import android.net.wifi.WifiManager
-import android.service.quicksettings.Tile
-import android.service.quicksettings.TileService
-
-/**
- * Android Quick Settings Tile + Güvenilen Ağ Pas Geçme + Uygulama Tetikleyici
- * Profil: ${profile.name} (${profile.host}:${profile.port})
- */
-class FortiQuickTileService : TileService() {
-
-    private val trustedBypassSsids = setOf(${ssidSet})
-    private val autoTriggerPackages = setOf(${appSet})
-
-    override fun onStartListening() {
-        super.onStartListening()
-        qsTile?.apply {
-            label = "${(profile.quickTileLabel || profile.name).replace(/"/g, '\\"')}"
-            subtitle = if (isOnTrustedWifi()) "Pas Geçildi" else "${profile.host}"
-            state = if (isOnTrustedWifi()) Tile.STATE_UNAVAILABLE else Tile.STATE_INACTIVE
-            updateTile()
-        }
-    }
-
-    override fun onClick() {
-        super.onClick()
-        if (isOnTrustedWifi()) {
-            // Güvenilen iş yeri Wi-Fi ağındayken VPN bağlantısını pas geç
-            qsTile?.apply {
-                state = Tile.STATE_INACTIVE
-                subtitle = "Ofis Ağı (Pas)"
-                updateTile()
-            }
-            return
-        }
-
-        val launchIntent = packageManager
-            .getLaunchIntentForPackage("com.fortinet.forticlient_fa")
-            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-
-        if (launchIntent != null) {
-            startActivityAndCollapse(launchIntent)
-            qsTile?.apply {
-                state = if (state == Tile.STATE_ACTIVE) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
-                updateTile()
-            }
-        }
-    }
-
-    fun shouldAutoConnectForApp(foregroundPackage: String): Boolean {
-        if (isOnTrustedWifi()) return false
-        return autoTriggerPackages.contains(foregroundPackage)
-    }
-
-    private fun isOnTrustedWifi(): Boolean {
-        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        val rawSsid = wifiManager?.connectionInfo?.ssid?.trim('"') ?: return false
-        return trustedBypassSsids.any { it.equals(rawSsid, ignoreCase = true) }
-    }
-}
+val profileConfig = LocalVpnProfile(
+    id = "${profile.id}",
+    name = "${profile.name.replace(/"/g, '\\"')}",
+    host = "${profile.host}",
+    port = ${profile.port},
+    realm = "${profile.realm.replace(/"/g, '\\"')}",
+    username = "${profile.username.replace(/"/g, '\\"')}",
+    trustedCert = "${profile.trustedCert}",
+    splitTunnel = ${profile.splitTunnel},
+    ignoreInvalidCert = ${profile.ignoreInvalidCert},
+    quickTileLabel = "${(profile.quickTileLabel || profile.name).replace(/"/g, '\\"')}",
+    perAppMode = "${profile.perAppMode}",
+    autoTriggerApps = listOf(${appSet}),
+    bypassNetworks = listOf(${ssidSet})
+)
+// Kimlik doğrulama: Kullanıcı adı + Android Keystore (AES-256-GCM) ile cihazda şifreli parola
+// Protokol: Doğrudan HTTPS /remote/logincheck -> SVPNCOOKIE -> /remote/sslvpn-tunnel (Android VpnService)
 `;
 }
 

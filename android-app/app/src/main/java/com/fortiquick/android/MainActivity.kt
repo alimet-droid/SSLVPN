@@ -1,9 +1,12 @@
 package com.fortiquick.android
 
+import android.Manifest
 import android.annotation.SuppressLint
-import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -11,24 +14,39 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private var pendingEphemeralPassword: String = ""
 
     companion object {
-        const val PREFS_NAME = "fortiquick_prefs"
-        const val KEY_TILE_LABEL = "tile_label"
-        const val KEY_BYPASS_SSIDS = "bypass_ssids"
-        const val KEY_TRIGGER_APPS = "trigger_apps"
         private const val APP_URL =
             "https://ais-pre-tf7ro5uakopcxejc4rpofm-1048883005146.europe-west2.run.app"
     }
 
+    private val vpnConsentLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            if (result.resultCode == RESULT_OK) {
+                launchTunnelService(pendingEphemeralPassword)
+            }
+            pendingEphemeralPassword = ""
+        }
+
+    private val runtimePermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { _ ->
+            FortiQuickTileService.requestTileSync(this)
+        }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        requestHelpfulPermissions()
 
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true
@@ -36,7 +54,7 @@ class MainActivity : AppCompatActivity() {
             settings.databaseEnabled = true
             settings.useWideViewPort = true
             settings.loadWithOverviewMode = true
-            addJavascriptInterface(NativeSyncBridge(applicationContext), "FortiQuickAndroid")
+            addJavascriptInterface(NativeVpnBridge(), "FortiQuickAndroid")
             webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
@@ -44,7 +62,12 @@ class MainActivity : AppCompatActivity() {
                     request: WebResourceRequest?
                 ): Boolean {
                     val uri = request?.url ?: return false
-                    return handleExternalUri(uri)
+                    val host = uri.host?.lowercase() ?: ""
+                    if (uri.scheme == "https" && !host.endsWith(".run.app") && !host.contains("google.com") && !host.contains("firebaseapp.com")) {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        return true
+                    }
+                    return false
                 }
             }
         }
@@ -63,50 +86,128 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun handleExternalUri(uri: Uri): Boolean {
-        val scheme = uri.scheme?.lowercase() ?: return false
-        if (scheme == "intent") {
-            return try {
-                val parsed = Intent.parseUri(uri.toString(), Intent.URI_INTENT_SCHEME)
-                parsed.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                startActivity(parsed)
-                true
-            } catch (_: Exception) {
-                openFortiClientOrStore()
-                true
+    private fun requestHelpfulPermissions() {
+        val needed = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        if (needed.isNotEmpty()) {
+            runtimePermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    private fun requestConnectWithConsent(ephemeralPassword: String) {
+        val prepareIntent = VpnService.prepare(this)
+        if (prepareIntent != null) {
+            pendingEphemeralPassword = ephemeralPassword
+            vpnConsentLauncher.launch(prepareIntent)
+        } else {
+            launchTunnelService(ephemeralPassword)
+        }
+    }
+
+    private fun launchTunnelService(ephemeralPassword: String) {
+        val intent = Intent(this, SslVpnTunnelService::class.java).apply {
+            action = SslVpnTunnelService.ACTION_CONNECT
+            if (ephemeralPassword.isNotEmpty()) {
+                putExtra(SslVpnTunnelService.EXTRA_EPHEMERAL_PASSWORD, ephemeralPassword)
             }
         }
-        val host = uri.host?.lowercase() ?: ""
-        if (scheme == "https" && !host.endsWith(".run.app") && !host.contains("google.com") && !host.contains("firebaseapp.com")) {
-            startActivity(Intent(Intent.ACTION_VIEW, uri))
-            return true
-        }
-        return false
-    }
-
-    private fun openFortiClientOrStore() {
-        val launch = packageManager.getLaunchIntentForPackage("com.fortinet.forticlient_fa")
-        if (launch != null) {
-            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(launch)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent)
         } else {
-            val storeIntent = Intent(
-                Intent.ACTION_VIEW,
-                Uri.parse("https://play.google.com/store/apps/details?id=com.fortinet.forticlient_fa")
-            )
-            startActivity(storeIntent)
+            startService(intent)
         }
     }
 
-    class NativeSyncBridge(private val ctx: Context) {
+    inner class NativeVpnBridge {
         @JavascriptInterface
-        fun syncQuickTileConfig(label: String, bypassSsidsCsv: String, triggerAppsCsv: String) {
-            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            prefs.edit()
-                .putString(KEY_TILE_LABEL, label.take(24))
-                .putString(KEY_BYPASS_SSIDS, bypassSsidsCsv.take(640))
-                .putString(KEY_TRIGGER_APPS, triggerAppsCsv.take(1200))
-                .apply()
+        fun isNativeApp(): Boolean = true
+
+        @JavascriptInterface
+        fun syncActiveProfile(profileJson: String) {
+            try {
+                val obj = JSONObject(profileJson)
+                val apps = mutableListOf<String>()
+                val appsArr = obj.optJSONArray("autoTriggerApps")
+                if (appsArr != null) {
+                    for (i in 0 until appsArr.length()) {
+                        val v = appsArr.optString(i).trim()
+                        if (v.isNotEmpty()) apps.add(v)
+                    }
+                }
+                val ssids = mutableListOf<String>()
+                val ssidArr = obj.optJSONArray("bypassNetworks")
+                if (ssidArr != null) {
+                    for (i in 0 until ssidArr.length()) {
+                        val v = ssidArr.optString(i).trim()
+                        if (v.isNotEmpty()) ssids.add(v)
+                    }
+                }
+
+                VpnConfigStore.saveActiveProfile(
+                    applicationContext,
+                    LocalVpnProfile(
+                        id = obj.optString("id"),
+                        name = obj.optString("name", "SSL VPN"),
+                        host = obj.optString("host"),
+                        port = obj.optInt("port", 443),
+                        realm = obj.optString("realm"),
+                        username = obj.optString("username"),
+                        trustedCert = obj.optString("trustedCert"),
+                        splitTunnel = obj.optBoolean("splitTunnel", true),
+                        ignoreInvalidCert = obj.optBoolean("ignoreInvalidCert", false),
+                        quickTileLabel = obj.optString("quickTileLabel", "SSL VPN"),
+                        perAppMode = obj.optString("perAppMode", "off"),
+                        autoTriggerApps = apps,
+                        bypassNetworks = ssids
+                    )
+                )
+                FortiQuickTileService.requestTileSync(applicationContext)
+            } catch (_: Exception) {
+                // Ignore malformed payload
+            }
+        }
+
+        @JavascriptInterface
+        fun saveEncryptedPassword(profileId: String, password: String) {
+            VpnConfigStore.savePassword(applicationContext, profileId, password)
+        }
+
+        @JavascriptInterface
+        fun hasEncryptedPassword(profileId: String): Boolean {
+            return VpnConfigStore.hasSavedPassword(applicationContext, profileId)
+        }
+
+        @JavascriptInterface
+        fun connectVpn(ephemeralPassword: String) {
+            runOnUiThread {
+                requestConnectWithConsent(ephemeralPassword)
+            }
+        }
+
+        @JavascriptInterface
+        fun disconnectVpn() {
+            runOnUiThread {
+                val intent = Intent(this@MainActivity, SslVpnTunnelService::class.java)
+                    .setAction(SslVpnTunnelService.ACTION_DISCONNECT)
+                startService(intent)
+            }
+        }
+
+        @JavascriptInterface
+        fun getTunnelStatusJson(): String {
+            return JSONObject().apply {
+                put("state", SslVpnTunnelService.currentState)
+                put("detail", SslVpnTunnelService.statusDetail)
+                put("ip", SslVpnTunnelService.assignedTunnelIp)
+                put("profileId", SslVpnTunnelService.activeProfileId)
+            }.toString()
         }
     }
 }
