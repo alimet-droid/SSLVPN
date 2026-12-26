@@ -194,6 +194,25 @@ function AppContent() {
     return profiles.find((p) => p.quickTileEnabled) ?? profiles[0];
   }, [profiles, selectedProfileId]);
 
+  // Sync active profile rules to Android APK Quick Settings Tile bridge when running inside native APK
+  useEffect(() => {
+    if (!activeProfile) return;
+    const bridge = (
+      window as unknown as {
+        FortiQuickAndroid?: {
+          syncQuickTileConfig?: (label: string, bypassCsv: string, appsCsv: string) => void;
+        };
+      }
+    ).FortiQuickAndroid;
+    if (bridge?.syncQuickTileConfig) {
+      bridge.syncQuickTileConfig(
+        activeProfile.quickTileLabel || activeProfile.name,
+        activeProfile.bypassNetworks.join(','),
+        activeProfile.autoTriggerApps.join(','),
+      );
+    }
+  }, [activeProfile]);
+
   // Live elapsed timer when connected
   useEffect(() => {
     if (!connectedProfileId || !connectedSinceMs) {
