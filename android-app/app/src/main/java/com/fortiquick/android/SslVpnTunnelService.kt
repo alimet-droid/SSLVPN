@@ -848,11 +848,9 @@ class SslVpnTunnelService : VpnService() {
         }
     }
 
-    /**
-     * Exact OpenConnect PPP_ENCAP_FORTINET frame writer:
-     * [totalLen:2][0x50][0x50][pppLen:2][0xFF][0x03][proto:2][payload...]
-     * (NO 0x7E HDLC flags, NO 0x7D byte-stuffing, NO CRC-16 FCS!)
-     */
+    // Exact OpenConnect PPP_ENCAP_FORTINET frame writer:
+    // totalLen(2) + 0x50 0x50 + pppLen(2) + 0xFF 0x03 + proto(2) + payload
+    // (NO 0x7E HDLC flags, NO 0x7D byte-stuffing, NO CRC-16 FCS)
     private fun sendFortiPppFrame(out: OutputStream, protocol: Int, payload: ByteArray) {
         val pppLen = 4 + payload.size
         val totalLen = 6 + pppLen
