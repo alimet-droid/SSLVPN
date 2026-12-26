@@ -1,0 +1,229 @@
+{
+  "entities": {
+    "VpnProfile": {
+      "title": "VpnProfile",
+      "description": "Fortinet FortiClient SSL VPN connection profile owned by a single user. Passwords are never stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the profile owner."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Human-readable profile label."
+        },
+        "host": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[a-zA-Z0-9.\\-]+$",
+          "description": "Remote FortiGate SSL VPN hostname or IPv4 address."
+        },
+        "port": {
+          "type": "integer",
+          "description": "SSL VPN TCP/UDP port between 1 and 65535."
+        },
+        "realm": {
+          "type": "string",
+          "maxLength": 100,
+          "pattern": "^[a-zA-Z0-9_\\-/]*$",
+          "description": "Optional Fortinet SSL VPN realm path."
+        },
+        "username": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Corporate login username (never password)."
+        },
+        "authMethod": {
+          "type": "string",
+          "enum": ["password", "saml", "fortitoken", "cert"],
+          "description": "Authentication method configured on the FortiGate portal."
+        },
+        "trustedCert": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-fA-F0-9:]*$",
+          "description": "Optional SHA-256 certificate fingerprint for trusted-cert pinning."
+        },
+        "useDtls": {
+          "type": "boolean",
+          "description": "Prefer DTLS over TLS when supported."
+        },
+        "splitTunnel": {
+          "type": "boolean",
+          "description": "Use split tunneling for corporate subnets."
+        },
+        "alwaysOn": {
+          "type": "boolean",
+          "description": "Keep VPN active on Android Always-On mode."
+        },
+        "autoReconnect": {
+          "type": "boolean",
+          "description": "Automatically reconnect when switching between Wi-Fi and mobile data."
+        },
+        "ignoreInvalidCert": {
+          "type": "boolean",
+          "description": "Allow self-signed corporate certificates."
+        },
+        "pinnedShortcut": {
+          "type": "boolean",
+          "description": "Display this profile in the Quick Toggle shortcut grid."
+        },
+        "quickTileEnabled": {
+          "type": "boolean",
+          "description": "Assign this profile as the primary Android Quick Settings Tile target."
+        },
+        "quickTileLabel": {
+          "type": "string",
+          "maxLength": 24,
+          "description": "Short label shown on Android Quick Settings Tile."
+        },
+        "perAppMode": {
+          "type": "string",
+          "enum": ["off", "auto_connect", "split_only"],
+          "description": "Per-app VPN trigger mode for selected Android apps."
+        },
+        "autoTriggerApps": {
+          "type": "array",
+          "description": "Up to 10 Android package identifiers that automatically trigger this VPN profile."
+        },
+        "bypassNetworks": {
+          "type": "array",
+          "description": "Up to 10 trusted Wi-Fi SSIDs or network names where VPN auto-connect is bypassed."
+        },
+        "shortcutOrder": {
+          "type": "integer",
+          "description": "Ordering weight for quick shortcuts (0 to 100)."
+        },
+        "lastLatencyMs": {
+          "type": "integer",
+          "description": "Last measured gateway probe latency in milliseconds (0 to 60000)."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Optional user notes such as internal subnet or IT contact."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "host",
+        "port",
+        "realm",
+        "username",
+        "authMethod",
+        "trustedCert",
+        "useDtls",
+        "splitTunnel",
+        "alwaysOn",
+        "autoReconnect",
+        "ignoreInvalidCert",
+        "pinnedShortcut",
+        "quickTileEnabled",
+        "quickTileLabel",
+        "perAppMode",
+        "autoTriggerApps",
+        "bypassNetworks",
+        "shortcutOrder",
+        "lastLatencyMs",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ConnectionLog": {
+      "title": "ConnectionLog",
+      "description": "Immutable session event record linked to a user's VPN profile.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the log owner."
+        },
+        "profileId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Referenced VpnProfile document ID."
+        },
+        "profileName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Snapshot of profile name at event time."
+        },
+        "host": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 253,
+          "pattern": "^[a-zA-Z0-9.\\-]+$",
+          "description": "Gateway hostname at event time."
+        },
+        "port": {
+          "type": "integer",
+          "description": "Gateway port between 1 and 65535."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["connected", "disconnected", "probe_ok", "probe_fail", "launched_android", "bypassed_network"],
+          "description": "Recorded connection event type."
+        },
+        "durationSec": {
+          "type": "integer",
+          "description": "Session duration in seconds (0 to 864000)."
+        },
+        "latencyMs": {
+          "type": "integer",
+          "description": "Measured probe latency in milliseconds (0 to 60000)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the event."
+        }
+      },
+      "required": [
+        "ownerId",
+        "profileId",
+        "profileName",
+        "host",
+        "port",
+        "action",
+        "durationSec",
+        "latencyMs",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/vpn_profiles/{profileId}": {
+      "schema": { "$ref": "#/entities/VpnProfile" },
+      "description": "User-owned Fortinet SSL VPN configuration profiles."
+    },
+    "/connection_logs/{logId}": {
+      "schema": { "$ref": "#/entities/ConnectionLog" },
+      "description": "Immutable VPN toggle, Android launch, and gateway probe history logs."
+    }
+  }
+}

@@ -1,0 +1,173 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Global Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidBoundedStringList(items, maxLen) {
+      return items is list
+        && items.size() <= 10
+        && (items.size() == 0 || (items[0] is string && items[0].size() >= 1 && items[0].size() <= maxLen));
+    }
+
+    function isValidVpnProfile(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'host', 'port', 'realm', 'username', 'authMethod',
+          'trustedCert', 'useDtls', 'splitTunnel', 'alwaysOn', 'autoReconnect',
+          'ignoreInvalidCert', 'pinnedShortcut', 'quickTileEnabled', 'quickTileLabel',
+          'perAppMode', 'autoTriggerApps', 'bypassNetworks', 'shortcutOrder',
+          'lastLatencyMs', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'host', 'port', 'realm', 'username', 'authMethod',
+          'trustedCert', 'useDtls', 'splitTunnel', 'alwaysOn', 'autoReconnect',
+          'ignoreInvalidCert', 'pinnedShortcut', 'quickTileEnabled', 'quickTileLabel',
+          'perAppMode', 'autoTriggerApps', 'bypassNetworks', 'shortcutOrder',
+          'lastLatencyMs', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.host is string && data.host.size() >= 1 && data.host.size() <= 253 && data.host.matches('^[a-zA-Z0-9.\\-]+$')
+        && data.port is int && data.port >= 1 && data.port <= 65535
+        && data.realm is string && data.realm.size() <= 100 && data.realm.matches('^[a-zA-Z0-9_\\-/]*$')
+        && data.username is string && data.username.size() <= 120
+        && data.authMethod is string && data.authMethod in ['password', 'saml', 'fortitoken', 'cert']
+        && data.trustedCert is string && data.trustedCert.size() <= 128 && data.trustedCert.matches('^[a-fA-F0-9:]*$')
+        && data.useDtls is bool
+        && data.splitTunnel is bool
+        && data.alwaysOn is bool
+        && data.autoReconnect is bool
+        && data.ignoreInvalidCert is bool
+        && data.pinnedShortcut is bool
+        && data.quickTileEnabled is bool
+        && data.quickTileLabel is string && data.quickTileLabel.size() <= 24
+        && data.perAppMode is string && data.perAppMode in ['off', 'auto_connect', 'split_only']
+        && isValidBoundedStringList(data.autoTriggerApps, 120)
+        && isValidBoundedStringList(data.bypassNetworks, 64)
+        && data.shortcutOrder is int && data.shortcutOrder >= 0 && data.shortcutOrder <= 100
+        && data.lastLatencyMs is int && data.lastLatencyMs >= 0 && data.lastLatencyMs <= 60000
+        && data.notes is string && data.notes.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConnectionLog(data) {
+      return data.keys().hasAll([
+          'ownerId', 'profileId', 'profileName', 'host', 'port',
+          'action', 'durationSec', 'latencyMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'profileId', 'profileName', 'host', 'port',
+          'action', 'durationSec', 'latencyMs', 'createdAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.profileId)
+        && data.profileName is string && data.profileName.size() >= 1 && data.profileName.size() <= 80
+        && data.host is string && data.host.size() >= 1 && data.host.size() <= 253 && data.host.matches('^[a-zA-Z0-9.\\-]+$')
+        && data.port is int && data.port >= 1 && data.port <= 65535
+        && data.action is string && data.action in ['connected', 'disconnected', 'probe_ok', 'probe_fail', 'launched_android', 'bypassed_network']
+        && data.durationSec is int && data.durationSec >= 0 && data.durationSec <= 864000
+        && data.latencyMs is int && data.latencyMs >= 0 && data.latencyMs <= 60000
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection: vpn_profiles ---
+    match /vpn_profiles/{profileId} {
+      allow get: if isSignedIn()
+        && isValidId(profileId)
+        && existing().ownerId == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(profileId)
+        && isValidVpnProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(profileId)
+        && isValidVpnProfile(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Edit full SSL VPN configuration
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'host', 'port', 'realm', 'username', 'authMethod',
+            'trustedCert', 'useDtls', 'splitTunnel', 'alwaysOn', 'autoReconnect',
+            'ignoreInvalidCert', 'pinnedShortcut', 'quickTileEnabled', 'quickTileLabel',
+            'perAppMode', 'autoTriggerApps', 'bypassNetworks', 'shortcutOrder',
+            'lastLatencyMs', 'notes', 'updatedAt'
+          ]) ||
+          // Action 2: Quick shortcut pin / Quick Settings Tile toggle
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'pinnedShortcut', 'quickTileEnabled', 'quickTileLabel', 'shortcutOrder', 'updatedAt'
+          ]) ||
+          // Action 3: Update per-app auto-VPN & trusted Wi-Fi bypass rules
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'perAppMode', 'autoTriggerApps', 'bypassNetworks', 'updatedAt'
+          ]) ||
+          // Action 4: Record probe latency & certificate fingerprint
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'lastLatencyMs', 'trustedCert', 'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(profileId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    // --- Collection: connection_logs ---
+    match /connection_logs/{logId} {
+      allow get: if isSignedIn()
+        && isValidId(logId)
+        && existing().ownerId == request.auth.uid;
+
+      allow list: if isSignedIn()
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidConnectionLog(incoming())
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/vpn_profiles/$(incoming().profileId))
+        && get(/databases/$(database)/documents/vpn_profiles/$(incoming().profileId)).data.ownerId == request.auth.uid;
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser()
+        && isValidId(logId)
+        && existing().ownerId == request.auth.uid;
+    }
+  }
+}
