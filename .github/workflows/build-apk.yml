@@ -23,7 +23,7 @@ jobs:
 
       - name: Build bundled web UI for offline Android APK
         run: |
-          npm install --no-audit --no-fund
+          npm install --legacy-peer-deps --no-audit --no-fund
           npm run build
           rm -rf android-app/app/src/main/assets
           mkdir -p android-app/app/src/main/assets
