@@ -13,15 +13,25 @@ import android.provider.MediaStore
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.webkit.WebViewAssetLoader
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.InetSocketAddress
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 class MainActivity : AppCompatActivity() {
 
@@ -29,8 +39,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingEphemeralPassword: String = ""
 
     companion object {
-        private const val APP_URL =
-            "https://ais-pre-tf7ro5uakopcxejc4rpofm-1048883005146.europe-west2.run.app"
+        private const val LOCAL_APP_URL = "https://appassets.androidplatform.net/index.html"
     }
 
     private val vpnConsentLauncher =
@@ -52,6 +61,10 @@ class MainActivity : AppCompatActivity() {
 
         requestHelpfulPermissions()
 
+        val assetLoader = WebViewAssetLoader.Builder()
+            .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
+
         webView = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -61,13 +74,24 @@ class MainActivity : AppCompatActivity() {
             addJavascriptInterface(NativeVpnBridge(), "FortiQuickAndroid")
             webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val uri = request?.url ?: return null
+                    return assetLoader.shouldInterceptRequest(uri)
+                }
+
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?
                 ): Boolean {
                     val uri = request?.url ?: return false
                     val host = uri.host?.lowercase() ?: ""
-                    if (uri.scheme == "https" && !host.endsWith(".run.app")) {
+                    if (host == "appassets.androidplatform.net") {
+                        return false
+                    }
+                    if (uri.scheme == "https" || uri.scheme == "http") {
                         startActivity(Intent(Intent.ACTION_VIEW, uri))
                         return true
                     }
@@ -77,7 +101,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContentView(webView)
-        webView.loadUrl(APP_URL)
+        webView.loadUrl(LOCAL_APP_URL)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -158,6 +182,91 @@ class MainActivity : AppCompatActivity() {
     inner class NativeVpnBridge {
         @JavascriptInterface
         fun isNativeApp(): Boolean = true
+
+        @JavascriptInterface
+        fun getNativeSavedProfileJson(): String {
+            val p = VpnConfigStore.loadActiveProfile(applicationContext) ?: return ""
+            if (p.host.isBlank()) return ""
+            return JSONObject().apply {
+                put("id", p.id)
+                put("name", p.name)
+                put("host", p.host)
+                put("port", p.port)
+                put("realm", p.realm)
+                put("username", p.username)
+                put("trustedCert", p.trustedCert)
+                put("splitTunnel", p.splitTunnel)
+                put("ignoreInvalidCert", p.ignoreInvalidCert)
+                put("quickTileLabel", p.quickTileLabel)
+                put("perAppMode", p.perAppMode)
+                put("autoTriggerApps", JSONArray(p.autoTriggerApps))
+                put("bypassNetworks", JSONArray(p.bypassNetworks))
+            }.toString()
+        }
+
+        @JavascriptInterface
+        fun probeGatewayJson(rawHost: String, port: Int): String {
+            val host = rawHost.trim()
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .substringBefore("/")
+                .substringBefore(":")
+                .trim()
+            val safePort = port.coerceIn(1, 65535)
+            if (host.isEmpty()) {
+                return JSONObject()
+                    .put("reachable", false)
+                    .put("host", host)
+                    .put("port", safePort)
+                    .put("error", "Geçerli sunucu adresi girin.")
+                    .toString()
+            }
+
+            val startMs = System.currentTimeMillis()
+            return try {
+                var leafCert: X509Certificate? = null
+                val trustAll = object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) {}
+                    override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {
+                        if (!chain.isNullOrEmpty()) leafCert = chain[0]
+                    }
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                }
+                val ctx = SSLContext.getInstance("TLS")
+                ctx.init(null, arrayOf<TrustManager>(trustAll), SecureRandom())
+                val socket = ctx.socketFactory.createSocket() as SSLSocket
+                socket.use { s ->
+                    s.connect(InetSocketAddress(host, safePort), 8_000)
+                    s.soTimeout = 8_000
+                    s.startHandshake()
+                    val latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1)
+                    val cert = leafCert ?: (s.session.peerCertificates.firstOrNull() as? X509Certificate)
+                    val sha256 = if (cert != null) {
+                        val digest = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+                        digest.joinToString(":") { "%02X".format(it) }
+                    } else {
+                        ""
+                    }
+                    JSONObject().apply {
+                        put("reachable", true)
+                        put("host", host)
+                        put("port", safePort)
+                        put("latencyMs", latencyMs)
+                        put("tlsProtocol", s.session.protocol ?: "TLS")
+                        put("certSubject", cert?.subjectX500Principal?.name ?: host)
+                        put("certIssuer", cert?.issuerX500Principal?.name ?: "Bilinmiyor")
+                        put("sha256Fingerprint", sha256)
+                    }.toString()
+                }
+            } catch (e: Exception) {
+                JSONObject().apply {
+                    put("reachable", false)
+                    put("host", host)
+                    put("port", safePort)
+                    put("error", e.message ?: "Sunucuya bağlanılamadı.")
+                }.toString()
+            }
+        }
 
         @JavascriptInterface
         fun getInstalledAppsJson(): String {

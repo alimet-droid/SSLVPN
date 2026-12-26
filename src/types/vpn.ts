@@ -99,10 +99,10 @@ export const ACTION_LABELS: Record<ConnectionAction, string> = {
 
 export const DEFAULT_LOCAL_PROFILES: VpnProfile[] = [
   {
-    id: 'local_office_main',
+    id: 'local_akdeniz_vpn',
     ownerId: 'local',
-    name: 'İş Yeri SSL VPN',
-    host: 'vpn.sirketiniz.com',
+    name: 'AkdenizVPN',
+    host: 'sslvpn.akdeniz.edu.tr',
     port: 443,
     realm: '',
     username: '',
@@ -115,7 +115,7 @@ export const DEFAULT_LOCAL_PROFILES: VpnProfile[] = [
     ignoreInvalidCert: true,
     pinnedShortcut: true,
     quickTileEnabled: true,
-    quickTileLabel: 'Ofis VPN',
+    quickTileLabel: 'AkdenizVPN',
     perAppMode: 'off',
     autoTriggerApps: [],
     bypassNetworks: [],

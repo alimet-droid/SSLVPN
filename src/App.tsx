@@ -30,6 +30,8 @@ type TabKey = 'shortcuts' | 'profiles' | 'android' | 'history';
 
 interface NativeAndroidBridge {
   isNativeApp?: () => boolean;
+  getNativeSavedProfileJson?: () => string;
+  probeGatewayJson?: (host: string, port: number) => string;
   getInstalledAppsJson?: () => string;
   saveExportFile?: (filename: string, content: string, mimeType: string) => string;
   syncActiveProfile?: (profileJson: string) => void;
@@ -53,12 +55,64 @@ const THEME_KEY = 'fortiquick_theme_v1';
 function loadLocalProfiles(): VpnProfile[] {
   try {
     const raw = localStorage.getItem(LOCAL_PROFILES_KEY);
-    if (!raw) return DEFAULT_LOCAL_PROFILES;
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_LOCAL_PROFILES;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
   } catch {
-    return DEFAULT_LOCAL_PROFILES;
+    // Fallback to native saved profile or default
   }
+
+  try {
+    const nativeRaw = getNativeBridge()?.getNativeSavedProfileJson?.();
+    if (nativeRaw) {
+      const p = JSON.parse(nativeRaw) as Record<string, unknown>;
+      if (typeof p.host === 'string' && p.host.trim().length > 0) {
+        const now = Date.now();
+        return [
+          {
+            id: typeof p.id === 'string' && p.id ? p.id : generateDocId('local'),
+            ownerId: 'local',
+            name: typeof p.name === 'string' && p.name ? p.name : 'SSL VPN',
+            host: p.host.trim(),
+            port: Number(p.port) || 443,
+            realm: typeof p.realm === 'string' ? p.realm : '',
+            username: typeof p.username === 'string' ? p.username : '',
+            authMethod: 'password',
+            trustedCert: typeof p.trustedCert === 'string' ? p.trustedCert : '',
+            useDtls: false,
+            splitTunnel: p.splitTunnel !== false,
+            alwaysOn: false,
+            autoReconnect: true,
+            ignoreInvalidCert: p.ignoreInvalidCert !== false,
+            pinnedShortcut: true,
+            quickTileEnabled: true,
+            quickTileLabel:
+              typeof p.quickTileLabel === 'string' && p.quickTileLabel
+                ? p.quickTileLabel
+                : typeof p.name === 'string' && p.name
+                  ? p.name
+                  : 'SSL VPN',
+            perAppMode:
+              p.perAppMode === 'auto_connect' || p.perAppMode === 'split_only'
+                ? p.perAppMode
+                : 'off',
+            autoTriggerApps: Array.isArray(p.autoTriggerApps) ? p.autoTriggerApps.map(String) : [],
+            bypassNetworks: Array.isArray(p.bypassNetworks) ? p.bypassNetworks.map(String) : [],
+            shortcutOrder: 1,
+            lastLatencyMs: 0,
+            notes: '',
+            createdAtMs: now,
+            updatedAtMs: now,
+          },
+        ];
+      }
+    }
+  } catch {
+    // Ignore parse failure
+  }
+
+  return DEFAULT_LOCAL_PROFILES;
 }
 
 function loadLocalLogs(): ConnectionLog[] {
@@ -342,9 +396,13 @@ function AppContent() {
       }
 
       if (bridge) {
+        if (!profile.username.trim()) {
+          showToast('Bağlanmak için lütfen kullanıcı adınızı girin.');
+          return;
+        }
         const hasStoredPass = Boolean(bridge.hasEncryptedPassword?.(profile.id));
         if (!sessionPassword && !hasStoredPass) {
-          showToast('Bağlanmak için lütfen iş yeri VPN parolanızı girin.');
+          showToast('Bağlanmak için lütfen VPN parolanızı girin.');
           return;
         }
         syncProfileToNative(bridge, profile);
@@ -408,6 +466,25 @@ function AppContent() {
 
   const handleProbeRaw = useCallback(
     async (host: string, port: number, realm: string): Promise<ProbeResult> => {
+      const bridge = getNativeBridge();
+      if (bridge?.probeGatewayJson) {
+        try {
+          const raw = bridge.probeGatewayJson(host, port);
+          const data = JSON.parse(raw) as ProbeResult;
+          setLastProbe(data);
+          return data;
+        } catch {
+          const fallback: ProbeResult = {
+            reachable: false,
+            host,
+            port,
+            error: 'Yerleşik TLS sunucu testi tamamlanamadı.',
+          };
+          setLastProbe(fallback);
+          return fallback;
+        }
+      }
+
       try {
         const response = await fetch('/api/vpn/probe', {
           method: 'POST',
@@ -494,6 +571,18 @@ function AppContent() {
     },
     [activeProfile?.id, showToast],
   );
+
+  const handleUpdateUsername = useCallback((profileId: string, nextUsername: string) => {
+    const clean = nextUsername.slice(0, 120);
+    setProfiles((prev) =>
+      prev.map((p) => {
+        if (p.id !== profileId) return p;
+        const updated: VpnProfile = { ...p, username: clean, updatedAtMs: Date.now() };
+        syncProfileToNative(getNativeBridge(), updated);
+        return updated;
+      }),
+    );
+  }, []);
 
   const handleUpdateQuickTileLabel = useCallback(
     (profileId: string, nextLabel: string) => {
@@ -616,6 +705,7 @@ function AppContent() {
             onChangeWifiSsid={setCurrentWifiSsid}
             sessionPassword={sessionPassword}
             onChangeSessionPassword={setSessionPassword}
+            onUpdateUsername={handleUpdateUsername}
             rememberOnDevice={rememberOnDevice}
             onChangeRememberOnDevice={setRememberOnDevice}
             nativeStatus={nativeStatus}
