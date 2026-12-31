@@ -11,6 +11,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
+import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -80,17 +81,45 @@ class SslVpnTunnelService : VpnService() {
             diagnosticLogs.add(msg)
         }
 
+        fun getCurrentWifiSsid(ctx: Context): String {
+            return try {
+                var ssid: String? = null
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val cm = ctx.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        val wifiInfo = caps.transportInfo as? WifiInfo
+                        ssid = wifiInfo?.ssid?.trim('"')
+                    }
+                }
+                if (ssid.isNullOrBlank() || ssid == "<unknown ssid>") {
+                    val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    @Suppress("DEPRECATION")
+                    ssid = wm?.connectionInfo?.ssid?.trim('"')
+                }
+                if (ssid.isNullOrBlank() || ssid == "<unknown ssid>") "" else ssid
+            } catch (_: SecurityException) {
+                ""
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
         fun findMatchingBypassSsid(ctx: Context, bypassNetworks: List<String>): String? {
             if (bypassNetworks.isEmpty()) return null
-            return try {
-                val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-                @Suppress("DEPRECATION")
-                val rawSsid = wm?.connectionInfo?.ssid?.trim('"') ?: return null
-                if (rawSsid.isBlank() || rawSsid == "<unknown ssid>") return null
-                bypassNetworks.firstOrNull { it.equals(rawSsid, ignoreCase = true) }
-            } catch (_: SecurityException) {
-                null
-            }
+            val currentSsid = getCurrentWifiSsid(ctx)
+            if (currentSsid.isBlank()) return null
+            return bypassNetworks.firstOrNull { it.equals(currentSsid, ignoreCase = true) }
+        }
+
+        fun markTrustedNetworkBypass(ctx: Context, ssid: String) {
+            diagnosticLogs.clear()
+            appendDiag("Güvenilen Wi-Fi ($ssid) algılandı -> VPN pas geçildi.")
+            currentState = "BYPASSED"
+            statusDetail = "Güvenilen ağ ($ssid) — VPN pas geçildi"
+            assignedTunnelIp = ""
+            activeProfileId = ""
+            FortiQuickTileService.requestTileSync(ctx)
         }
     }
 
@@ -117,23 +146,32 @@ class SslVpnTunnelService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_DISCONNECT -> {
+                AppAutoVpnWatcherService.markManualDisconnect()
                 stopTunnel("Bağlantı kapatıldı")
+                stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_CONNECT -> {
                 val profile = VpnConfigStore.loadActiveProfile(this)
+                // Always satisfy startForegroundService contract before any early exit
+                // so Android never crashes the app with ForegroundServiceDidNotStartInTimeException.
+                startForeground(
+                    NOTIFICATION_ID,
+                    buildNotification(profile?.name?.ifBlank { "SSL VPN" } ?: "SSL VPN", "Bağlantı hazırlanıyor...")
+                )
+
                 if (profile == null || profile.host.isBlank()) {
                     updateState("ERROR", "Geçerli SSL VPN profili bulunamadı.")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return START_NOT_STICKY
                 }
 
                 val bypassMatch = findMatchingBypassSsid(this, profile.bypassNetworks)
                 if (bypassMatch != null) {
-                    diagnosticLogs.clear()
-                    appendDiag("Güvenilen Wi-Fi ($bypassMatch) algılandı -> VPN pas geçildi.")
-                    updateState("BYPASSED", "Güvenilen ağ ($bypassMatch) — VPN pas geçildi")
+                    markTrustedNetworkBypass(this, bypassMatch)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return START_NOT_STICKY
                 }
@@ -147,11 +185,12 @@ class SslVpnTunnelService : VpnService() {
 
                 if (profile.username.isBlank() || password.isBlank()) {
                     updateState("ERROR", "Kullanıcı adı ve parola gerekli.")
+                    stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                     return START_NOT_STICKY
                 }
 
-                startForeground(NOTIFICATION_ID, buildNotification(profile.name, "Bağlanıyor..."))
+                updateNotification(profile.name, "Bağlanıyor...")
                 registerWifiBypassWatcher(profile)
                 startTunnel(profile, password)
                 return START_STICKY

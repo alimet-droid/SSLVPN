@@ -5,11 +5,13 @@ import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -112,6 +114,14 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+
+        AppAutoVpnWatcherService.syncWatcher(applicationContext)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AppAutoVpnWatcherService.syncWatcher(applicationContext)
+        FortiQuickTileService.requestTileSync(applicationContext)
     }
 
     private fun requestHelpfulPermissions() {
@@ -130,6 +140,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestConnectWithConsent(ephemeralPassword: String) {
+        // Check trusted Wi-Fi bypass BEFORE launching any foreground service so we never crash or open VPN
+        val activeProfile = VpnConfigStore.loadActiveProfile(applicationContext)
+        if (activeProfile != null) {
+            val matchedBypass = SslVpnTunnelService.findMatchingBypassSsid(
+                applicationContext,
+                activeProfile.bypassNetworks
+            )
+            if (matchedBypass != null) {
+                SslVpnTunnelService.markTrustedNetworkBypass(applicationContext, matchedBypass)
+                return
+            }
+        }
+
         val prepareIntent = VpnService.prepare(this)
         if (prepareIntent != null) {
             pendingEphemeralPassword = ephemeralPassword
@@ -370,6 +393,7 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
                 FortiQuickTileService.requestTileSync(applicationContext)
+                AppAutoVpnWatcherService.syncWatcher(applicationContext)
             } catch (_: Exception) {
             }
         }
@@ -382,6 +406,42 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun hasEncryptedPassword(profileId: String): Boolean {
             return VpnConfigStore.hasSavedPassword(applicationContext, profileId)
+        }
+
+        @JavascriptInterface
+        fun hasUsageAccessPermission(): Boolean {
+            return AppAutoVpnWatcherService.hasUsageAccess(applicationContext)
+        }
+
+        @JavascriptInterface
+        fun openUsageAccessSettings() {
+            runOnUiThread {
+                try {
+                    val pkgIntent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                    startActivity(pkgIntent)
+                } catch (_: Exception) {
+                    try {
+                        startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun getCurrentWifiSsid(): String {
+            return SslVpnTunnelService.getCurrentWifiSsid(applicationContext)
+        }
+
+        @JavascriptInterface
+        fun checkTrustedNetworkBypass(): String {
+            val activeProfile = VpnConfigStore.loadActiveProfile(applicationContext) ?: return ""
+            return SslVpnTunnelService.findMatchingBypassSsid(
+                applicationContext,
+                activeProfile.bypassNetworks
+            ) ?: ""
         }
 
         @JavascriptInterface
@@ -402,12 +462,24 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun getTunnelStatusJson(): String {
+            val activeProfile = VpnConfigStore.loadActiveProfile(applicationContext)
+            val currentSsid = SslVpnTunnelService.getCurrentWifiSsid(applicationContext)
+            val matchedBypass = if (activeProfile != null && currentSsid.isNotBlank()) {
+                activeProfile.bypassNetworks.firstOrNull { it.equals(currentSsid, ignoreCase = true) } ?: ""
+            } else {
+                ""
+            }
             return JSONObject().apply {
                 put("state", SslVpnTunnelService.currentState)
                 put("detail", SslVpnTunnelService.statusDetail)
                 put("ip", SslVpnTunnelService.assignedTunnelIp)
                 put("profileId", SslVpnTunnelService.activeProfileId)
                 put("logs", JSONArray(SslVpnTunnelService.diagnosticLogs.toList()))
+                put("currentWifiSsid", currentSsid)
+                put("matchedBypassSsid", matchedBypass)
+                put("hasUsageAccess", AppAutoVpnWatcherService.hasUsageAccess(applicationContext))
+                put("isWatcherRunning", AppAutoVpnWatcherService.isWatching)
+                put("hasVpnConsent", VpnService.prepare(applicationContext) == null)
             }.toString()
         }
     }

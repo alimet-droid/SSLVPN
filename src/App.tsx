@@ -37,6 +37,10 @@ interface NativeAndroidBridge {
   syncActiveProfile?: (profileJson: string) => void;
   saveEncryptedPassword?: (profileId: string, password: string) => void;
   hasEncryptedPassword?: (profileId: string) => boolean;
+  hasUsageAccessPermission?: () => boolean;
+  openUsageAccessSettings?: () => void;
+  getCurrentWifiSsid?: () => string;
+  checkTrustedNetworkBypass?: () => string;
   connectVpn?: (ephemeralPassword: string) => void;
   disconnectVpn?: () => void;
   getTunnelStatusJson?: () => string;
@@ -183,6 +187,7 @@ function AppContent() {
   const [connectedSinceMs, setConnectedSinceMs] = useState<number | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [currentWifiSsid, setCurrentWifiSsid] = useState('');
+  const [trustedNetworkAlert, setTrustedNetworkAlert] = useState<{ ssid: string } | null>(null);
 
   // Ephemeral in-memory password (optionally encrypted in Android Keystore on-device)
   const [sessionPassword, setSessionPassword] = useState('');
@@ -194,6 +199,11 @@ function AppContent() {
     ip: '',
     hasSavedPassword: false,
     logs: [],
+    currentWifiSsid: '',
+    matchedBypassSsid: '',
+    hasUsageAccess: false,
+    isWatcherRunning: false,
+    hasVpnConsent: false,
   }));
 
   const [probingId, setProbingId] = useState<string | null>(null);
@@ -289,6 +299,11 @@ function AppContent() {
           detail?: string;
           ip?: string;
           logs?: string[];
+          currentWifiSsid?: string;
+          matchedBypassSsid?: string;
+          hasUsageAccess?: boolean;
+          isWatcherRunning?: boolean;
+          hasVpnConsent?: boolean;
         };
         setNativeStatus((prev) => ({
           ...prev,
@@ -300,6 +315,12 @@ function AppContent() {
             ? Boolean(bridge.hasEncryptedPassword?.(activeProfile.id))
             : false,
           logs: Array.isArray(parsed.logs) ? parsed.logs.map(String) : [],
+          currentWifiSsid: typeof parsed.currentWifiSsid === 'string' ? parsed.currentWifiSsid : '',
+          matchedBypassSsid:
+            typeof parsed.matchedBypassSsid === 'string' ? parsed.matchedBypassSsid : '',
+          hasUsageAccess: Boolean(parsed.hasUsageAccess),
+          isWatcherRunning: Boolean(parsed.isWatcherRunning),
+          hasVpnConsent: Boolean(parsed.hasVpnConsent),
         }));
       } catch {
         // Ignore parse error
@@ -307,7 +328,11 @@ function AppContent() {
     };
     poll();
     const timer = window.setInterval(poll, 1500);
-    return () => window.clearInterval(timer);
+    window.addEventListener('focus', poll);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', poll);
+    };
   }, [activeProfile]);
 
   const effectiveConnected = nativeStatus.isNativeApp
@@ -365,19 +390,46 @@ function AppContent() {
     }
   }, [currentWifiSsid, connectedProfileId, connectedSinceMs, activeProfile, appendLog, showToast]);
 
+  const handleOpenUsageAccessSettings = useCallback(() => {
+    const bridge = getNativeBridge();
+    if (bridge?.openUsageAccessSettings) {
+      bridge.openUsageAccessSettings();
+      showToast('Kullanım Erişimi listesinden FortiQuick iznini etkinleştirin.');
+    }
+  }, [showToast]);
+
   const handleToggleVpn = useCallback(
     async (profile: VpnProfile) => {
       const bridge = getNativeBridge();
       const ssid = currentWifiSsid.trim();
-      const isBypassed =
+      const manualBypassMatch =
         Boolean(ssid) &&
-        profile.bypassNetworks.some((n) => n.toLowerCase() === ssid.toLowerCase());
+        profile.bypassNetworks.some((n) => n.toLowerCase() === ssid.toLowerCase())
+          ? ssid
+          : '';
 
-      if (isBypassed) {
+      if (bridge) {
+        syncProfileToNative(bridge, profile);
+      }
+
+      const nativeBypassMatch =
+        bridge?.checkTrustedNetworkBypass?.()?.trim() ||
+        (nativeStatus.currentWifiSsid &&
+        profile.bypassNetworks.some(
+          (n) => n.toLowerCase() === nativeStatus.currentWifiSsid.toLowerCase(),
+        )
+          ? nativeStatus.currentWifiSsid
+          : '');
+
+      const matchedTrustedSsid = nativeBypassMatch || manualBypassMatch;
+      if (matchedTrustedSsid) {
+        setTrustedNetworkAlert({ ssid: matchedTrustedSsid });
         appendLog(profile, 'bypassed_network', 0, 0);
-        showToast(`"${ssid}" güvenilen ağ listesinde — VPN bağlantısı pas geçildi.`);
+        showToast(`Güvenilen ağdasınız (${matchedTrustedSsid}) — VPN bağlantısı açılmadı.`);
         return;
       }
+
+      setTrustedNetworkAlert(null);
 
       const currentlyOn = bridge
         ? nativeStatus.state === 'CONNECTED' || nativeStatus.state === 'CONNECTING'
@@ -405,7 +457,6 @@ function AppContent() {
           showToast('Bağlanmak için lütfen VPN parolanızı girin.');
           return;
         }
-        syncProfileToNative(bridge, profile);
         if (sessionPassword && rememberOnDevice) {
           bridge.saveEncryptedPassword?.(profile.id, sessionPassword);
         }
@@ -428,6 +479,7 @@ function AppContent() {
       connectedProfileId,
       connectedSinceMs,
       currentWifiSsid,
+      nativeStatus.currentWifiSsid,
       nativeStatus.state,
       rememberOnDevice,
       sessionPassword,
@@ -703,6 +755,9 @@ function AppContent() {
             elapsedSec={elapsedSec}
             currentWifiSsid={currentWifiSsid}
             onChangeWifiSsid={setCurrentWifiSsid}
+            trustedNetworkAlert={trustedNetworkAlert}
+            onDismissTrustedAlert={() => setTrustedNetworkAlert(null)}
+            onOpenUsageAccessSettings={handleOpenUsageAccessSettings}
             sessionPassword={sessionPassword}
             onChangeSessionPassword={setSessionPassword}
             onUpdateUsername={handleUpdateUsername}
@@ -732,6 +787,9 @@ function AppContent() {
             activeProfileId={activeProfile?.id ?? null}
             installedApps={installedApps}
             isNativeApp={nativeStatus.isNativeApp}
+            hasUsageAccess={nativeStatus.hasUsageAccess}
+            currentNativeWifiSsid={nativeStatus.currentWifiSsid}
+            onOpenUsageAccessSettings={handleOpenUsageAccessSettings}
             editingProfile={editingProfile}
             onStartEdit={setEditingProfile}
             onSelectProfile={setSelectedProfileId}

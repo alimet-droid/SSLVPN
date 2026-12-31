@@ -26,6 +26,9 @@ interface ProfileManagerProps {
   activeProfileId: string | null;
   installedApps: InstalledAndroidApp[];
   isNativeApp: boolean;
+  hasUsageAccess: boolean;
+  currentNativeWifiSsid: string;
+  onOpenUsageAccessSettings: () => void;
   editingProfile: VpnProfile | 'new' | null;
   onStartEdit: (profile: VpnProfile | 'new' | null) => void;
   onSelectProfile: (profileId: string) => void;
@@ -63,6 +66,9 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
   activeProfileId,
   installedApps,
   isNativeApp,
+  hasUsageAccess,
+  currentNativeWifiSsid,
+  onOpenUsageAccessSettings,
   editingProfile,
   onStartEdit,
   onSelectProfile,
@@ -220,6 +226,9 @@ export const ProfileManager: React.FC<ProfileManagerProps> = ({
           initialProfile={editingProfile === 'new' ? null : editingProfile}
           installedApps={installedApps}
           isNativeApp={isNativeApp}
+          hasUsageAccess={hasUsageAccess}
+          currentNativeWifiSsid={currentNativeWifiSsid}
+          onOpenUsageAccessSettings={onOpenUsageAccessSettings}
           nextOrder={profiles.length + 1}
           onClose={() => onStartEdit(null)}
           onSave={onSaveProfile}
@@ -234,6 +243,9 @@ interface ProfileEditorSheetProps {
   initialProfile: VpnProfile | null;
   installedApps: InstalledAndroidApp[];
   isNativeApp: boolean;
+  hasUsageAccess: boolean;
+  currentNativeWifiSsid: string;
+  onOpenUsageAccessSettings: () => void;
   nextOrder: number;
   onClose: () => void;
   onSave: (draft: VpnProfileDraft, existingId?: string) => Promise<void>;
@@ -244,6 +256,9 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
   initialProfile,
   installedApps,
   isNativeApp,
+  hasUsageAccess,
+  currentNativeWifiSsid,
+  onOpenUsageAccessSettings,
   nextOrder,
   onClose,
   onSave,
@@ -627,6 +642,20 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
 
             {draft.perAppMode !== 'off' && (
               <div className="space-y-3">
+                {isNativeApp && draft.perAppMode === 'auto_connect' && !hasUsageAccess && (
+                  <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <p className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                      Seçili uygulamalar açıldığında VPN&apos;in otomatik bağlanabilmesi için Android <strong>Kullanım Erişimi</strong> iznini açmanız gerekir.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onOpenUsageAccessSettings}
+                      className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 whitespace-nowrap shrink-0"
+                    >
+                      İzin Ver
+                    </button>
+                  </div>
+                )}
                 {/* Currently Selected Apps */}
                 {draft.autoTriggerApps.length > 0 && (
                   <div className="space-y-1.5">
@@ -742,6 +771,27 @@ const ProfileEditorSheet: React.FC<ProfileEditorSheetProps> = ({
                 Ağ Ekle
               </button>
             </div>
+
+            {currentNativeWifiSsid &&
+              !draft.bypassNetworks.some(
+                (n) => n.toLowerCase() === currentNativeWifiSsid.toLowerCase(),
+              ) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (draft.bypassNetworks.length < 10) {
+                      setDraft((prev) => ({
+                        ...prev,
+                        bypassNetworks: [...prev.bypassNetworks, currentNativeWifiSsid],
+                      }));
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-400 hover:underline"
+                >
+                  <Wifi className="w-3.5 h-3.5" />
+                  Mevcut Wi-Fi ağını ekle: {currentNativeWifiSsid}
+                </button>
+              )}
 
             {draft.bypassNetworks.length > 0 && (
               <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl">

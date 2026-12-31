@@ -22,6 +22,11 @@ export interface NativeTunnelStatus {
   ip: string;
   hasSavedPassword: boolean;
   logs: string[];
+  currentWifiSsid: string;
+  matchedBypassSsid: string;
+  hasUsageAccess: boolean;
+  isWatcherRunning: boolean;
+  hasVpnConsent: boolean;
 }
 
 interface QuickControlDeckProps {
@@ -32,6 +37,9 @@ interface QuickControlDeckProps {
   elapsedSec: number;
   currentWifiSsid: string;
   onChangeWifiSsid: (ssid: string) => void;
+  trustedNetworkAlert: { ssid: string } | null;
+  onDismissTrustedAlert: () => void;
+  onOpenUsageAccessSettings: () => void;
   sessionPassword: string;
   onChangeSessionPassword: (val: string) => void;
   onUpdateUsername: (profileId: string, username: string) => void;
@@ -63,6 +71,9 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
   elapsedSec,
   currentWifiSsid,
   onChangeWifiSsid,
+  trustedNetworkAlert,
+  onDismissTrustedAlert,
+  onOpenUsageAccessSettings,
   sessionPassword,
   onChangeSessionPassword,
   onUpdateUsername,
@@ -115,10 +126,13 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
   const isConnecting = nativeStatus.isNativeApp && nativeStatus.state === 'CONNECTING';
   const isProbing = probingId === activeProfile.id;
   const trimmedSsid = currentWifiSsid.trim();
-  const isBypassedByNetwork =
-    (nativeStatus.isNativeApp && nativeStatus.state === 'BYPASSED') ||
-    (Boolean(trimmedSsid) &&
-      activeProfile.bypassNetworks.some((n) => n.toLowerCase() === trimmedSsid.toLowerCase()));
+  const manualMatchedSsid =
+    trimmedSsid &&
+    activeProfile.bypassNetworks.find((n) => n.toLowerCase() === trimmedSsid.toLowerCase())
+      ? trimmedSsid
+      : '';
+  const activeBypassSsid = nativeStatus.matchedBypassSsid || manualMatchedSsid;
+  const isBypassedByNetwork = Boolean(activeBypassSsid);
 
   const pinnedProfiles = profiles.filter((p) => p.pinnedShortcut);
   const shortcutProfiles = pinnedProfiles.length > 0 ? pinnedProfiles : profiles.slice(0, 4);
@@ -192,7 +206,7 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
                 <>
                   <Wifi className="w-4 h-4 text-amber-600 dark:text-amber-400" />
                   <span className="text-amber-700 dark:text-amber-300">
-                    Güvenilen Ağda VPN Pas Geçildi{trimmedSsid ? ` (${trimmedSsid})` : ''}
+                    Güvenilen Ağdasınız ({activeBypassSsid})
                   </span>
                 </>
               ) : isConnected ? (
@@ -223,6 +237,34 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
               )}
             </div>
           </div>
+
+          {trustedNetworkAlert && (
+            <div
+              role="alert"
+              className="mt-4 w-full rounded-2xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 px-4 py-3 text-left"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <Wifi className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="text-xs">
+                    <p className="font-semibold text-amber-900 dark:text-amber-200">
+                      Güvenilen Ağ: {trustedNetworkAlert.ssid}
+                    </p>
+                    <p className="mt-0.5 text-amber-800/90 dark:text-amber-300/90 leading-relaxed">
+                      Bu Wi-Fi ağı güvenilen ağlar listesinde olduğu için VPN bağlantısı açılmadı.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onDismissTrustedAlert}
+                  className="text-xs font-semibold text-amber-800 dark:text-amber-300 hover:underline shrink-0"
+                >
+                  Tamam
+                </button>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Built-in SSL VPN Credentials & Live Diagnostics */}
@@ -471,6 +513,15 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
                 Belirlediğiniz ofis Wi-Fi ağlarında VPN bağlantısı otomatik olarak pas geçilir.
               </p>
 
+              {nativeStatus.isNativeApp && nativeStatus.currentWifiSsid && (
+                <div className="mt-2.5 flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                  <Wifi className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>
+                    Bağlı Wi-Fi: <strong className="font-semibold">{nativeStatus.currentWifiSsid}</strong>
+                  </span>
+                </div>
+              )}
+
               <div className="mt-3">
                 <label htmlFor="active-wifi-ssid" className="sr-only">
                   Mevcut Wi-Fi SSID adı
@@ -527,6 +578,44 @@ export const QuickControlDeck: React.FC<QuickControlDeckProps> = ({
                     ? 'Seçtiğiniz uygulamalar açıldığında (güvenilen Wi-Fi dışında) VPN otomatik başlar:'
                     : 'Yalnızca seçtiğiniz uygulamalar Android VpnService tünelinden geçer:'}
               </p>
+
+              {nativeStatus.isNativeApp &&
+                activeProfile.perAppMode === 'auto_connect' &&
+                activeProfile.autoTriggerApps.length > 0 && (
+                  <div className="mt-3">
+                    {!nativeStatus.hasUsageAccess ? (
+                      <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 p-3 space-y-2">
+                        <p className="text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                          Seçili uygulamalar açıldığında VPN&apos;in otomatik başlaması için Android <strong>Kullanım Erişimi</strong> izni gereklidir.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={onOpenUsageAccessSettings}
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 transition-colors"
+                        >
+                          Kullanım Erişimi İzni Ver
+                        </button>
+                      </div>
+                    ) : !nativeStatus.hasSavedPassword ? (
+                      <p className="rounded-xl bg-slate-100 dark:bg-slate-800/80 px-3 py-2 text-xs text-slate-700 dark:text-slate-300">
+                        Otomatik bağlantı için VPN parolanızı yukarıdaki alana yazıp cihazda şifreli kaydedin.
+                      </p>
+                    ) : !nativeStatus.hasVpnConsent ? (
+                      <p className="rounded-xl bg-slate-100 dark:bg-slate-800/80 px-3 py-2 text-xs text-slate-700 dark:text-slate-300">
+                        Otomatik bağlantı için önce bir kez <strong>Bağlan</strong> tuşuna basıp Android VPN iznini onaylayın.
+                      </p>
+                    ) : (
+                      <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 px-3 py-2 text-xs font-medium text-emerald-800 dark:text-emerald-300 flex items-center gap-2">
+                        <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" aria-hidden="true" />
+                        <span>
+                          {nativeStatus.isWatcherRunning
+                            ? 'Otomatik uygulama izleyicisi aktif'
+                            : 'Kullanım erişimi aktif · İzleyici hazırlanıyor'}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
 
               {activeProfile.autoTriggerApps.length > 0 ? (
                 <ul className="mt-3 divide-y divide-slate-100 dark:divide-slate-800 text-xs">
