@@ -121,6 +121,15 @@ class SslVpnTunnelService : VpnService() {
             activeProfileId = ""
             FortiQuickTileService.requestTileSync(ctx)
         }
+
+        fun markConnectingStarting(ctx: Context, profileName: String) {
+            if (currentState != "CONNECTED") {
+                currentState = "CONNECTING"
+                statusDetail = "$profileName bağlanıyor..."
+                assignedTunnelIp = ""
+                FortiQuickTileService.requestTileSync(ctx)
+            }
+        }
     }
 
     private data class XmlTunnelConfig(
